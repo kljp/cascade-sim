@@ -4,12 +4,13 @@
   "gpu_profile": "Rubin",
   "status": "ok",
   "precision": {
-    "stored_precision": "mixed",
+    "preset": "bf16",
+    "stored_precision": "bf16",
     "stored_precision_by_component": {
       "embedding": "bf16",
       "attention": "bf16",
       "router": "bf16",
-      "routed_experts": "mxfp4",
+      "routed_experts": "bf16",
       "lm_head": "bf16"
     },
     "compute_precision": "bf16",
@@ -18,10 +19,11 @@
     "kv_cache_stored_precision": "bf16",
     "kv_cache_compute_precision": "bf16"
   },
+  "expert_routing": "max-distinct",
   "workload": {
-    "input_seq_len": 8192,
-    "final_seq_len": 100000,
-    "batch_size": 8
+    "input_seq_len": 1024,
+    "final_seq_len": 25000,
+    "batch_size": 32
   },
   "gpu_parameters": {
     "tensor_tflops": 4000,
@@ -44,44 +46,44 @@
   },
   "memory": {
     "capacity_gb": 288,
-    "resident_weights_gb": 65.248815744,
-    "prefill_end_kv_cache_gb": 2.45366784,
-    "final_kv_cache_gb": 29.528653824,
-    "prefill_peak_estimate_gb": 70.92971072,
-    "decode_peak_estimate_gb": 96.780733056,
-    "peak_estimate_gb": 96.780733056,
+    "resident_weights_gb": 233.658313344,
+    "prefill_end_kv_cache_gb": 1.358954496,
+    "final_kv_cache_gb": 29.641015296,
+    "prefill_peak_estimate_gb": 239.471722112,
+    "decode_peak_estimate_gb": 265.312382592,
+    "peak_estimate_gb": 265.312382592,
     "reserve_gb": 2,
     "oom_phases": [],
     "shortfall_gb": 0.0
   },
   "prefill": {
-    "tokens": 65536,
-    "latency_ms": 207.24856012763928,
-    "tokens_per_second": 316219.3260094931,
+    "tokens": 32768,
+    "latency_ms": 88.02217373925147,
+    "tokens_per_second": 372269.83392921893,
     "power_w": 2300,
-    "energy_j": 476.67168829357036,
-    "tokens_per_joule": 137.4866634823883,
-    "ttft_ms": 207.24856012763928,
-    "chunks": 4,
-    "overlap_saved_ms": 0.21962900945454525
+    "energy_j": 202.45099960027838,
+    "tokens_per_joule": 161.85644953444302,
+    "ttft_ms": 88.02217373925147,
+    "chunks": 1,
+    "overlap_saved_ms": 0.10981450472727272
   },
   "decode": {
-    "tokens": 734456,
-    "latency_ms": 137211.04401820467,
-    "tokens_per_second": 5352.746969132857,
+    "tokens": 767200,
+    "latency_ms": 270749.31567141955,
+    "tokens_per_second": 2833.6175036950835,
     "power_w": 2300,
-    "energy_j": 315585.4012418707,
-    "tokens_per_joule": 2.327281290927329,
-    "steps": 91807,
-    "mean_tpot_ms": 1.4945597178668801,
-    "first_step_ms": 0.879225829867264,
-    "last_step_ms": 2.109893605866496
+    "energy_j": 622723.4260442649,
+    "tokens_per_joule": 1.2320076103022102,
+    "steps": 23975,
+    "mean_tpot_ms": 11.292985012363694,
+    "first_step_ms": 10.650237713454546,
+    "last_step_ms": 11.93573231127284
   },
   "end_to_end": {
-    "latency_ms": 137418.2925783323,
-    "energy_j": 316062.0729301643,
-    "generated_tokens": 734464,
-    "generated_tokens_per_second": 5344.732394934501,
-    "generated_tokens_per_joule": 2.323796693449783
+    "latency_ms": 270837.3378451588,
+    "energy_j": 622925.8770438652,
+    "generated_tokens": 767232,
+    "generated_tokens_per_second": 2832.8147296981497,
+    "generated_tokens_per_joule": 1.2316585781296305
   }
 }
