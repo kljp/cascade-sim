@@ -177,22 +177,20 @@ def multi_microbatches(batch, topology, devices):
     return split_batch(batch, stages if batch >= stages else 1)
 
 
-def multi_layout(modes, model, batch, topology):
-    stages, degrees, layers = [], [], []
+def multi_layout(mode, model, batch, topology, devices):
+    groups, cp = package_stages(mode, model, topology)
+    stages, layers = [], []
     ranks = len(topology.chiplets)
-    packages = split_contiguous(tuple(enumerate(model.spec.layers, 1)), len(modes))
-    for device, (mode, package_layers) in enumerate(zip(modes, packages)):
-        groups, cp = package_stages(mode, model, topology)
+    packages = split_contiguous(tuple(enumerate(model.spec.layers, 1)), devices)
+    for device, package_layers in enumerate(packages):
         layers.extend(split_contiguous(package_layers, len(groups)))
         stages.extend(tuple(device * ranks + node for node in group) for group in groups)
-        degrees.extend([cp] * len(groups))
-    return (tuple(stages), degrees[0] if len(set(degrees)) == 1 else tuple(degrees),
-            multi_microbatches(batch, topology, len(modes)), tuple(layers))
+    return tuple(stages), cp, multi_microbatches(batch, topology, devices), tuple(layers)
 
 
 def mode_layout(mode, model, batch, topology=DEFAULT_TOPOLOGY, devices=1):
     if devices > 1:
-        return multi_layout((mode,) * devices, model, batch, topology)
+        return multi_layout(mode, model, batch, topology, devices)
     stages, cp = package_stages(mode, model, topology)
     if mode == "tp+pp":
         count = len(stages) if batch >= len(stages) else 1
@@ -200,10 +198,6 @@ def mode_layout(mode, model, batch, topology=DEFAULT_TOPOLOGY, devices=1):
         count = min(batch, len(stages))
     layers = split_contiguous(tuple(enumerate(model.spec.layers, 1)), len(stages))
     return stages, cp, split_batch(batch, count), layers
-
-
-def stage_context_degrees(cp, count):
-    return (cp,) * count if isinstance(cp, int) else cp
 
 
 def split_width(width, tp, storage, rank=0):
@@ -420,22 +414,22 @@ def rank_tokens(end, window, cp, rank):
     return (end + cp - 1 - rank)//cp - (start + cp - 1 - rank)//cp
 
 
-def placement(model, chip, net, layout, batch, prompt, final_context, *, embedding=True, output_head=True):
+def placement(model, chip, net, layout, batch, prompt, final_context):
     stages, cp, microbatches, layers = layout
     peak_by_chip, prompt_bytes = {}, {}
-    for index, (group, degree) in enumerate(zip(stages, stage_context_degrees(cp, len(stages)))):
-        shard = Shard(model, chip, net, group, degree, max(microbatches))
+    for index, group in enumerate(stages):
+        shard = Shard(model, chip, net, group, cp, max(microbatches))
         s = model.spec
         counts = Counter(kind for _, kind in layers[index])
         for rank, node in enumerate(group):
             weights = sum(n * shard.block_weights(kind, rank) for kind,n in counts.items())
-            if embedding and index == 0 and rank == 0:
+            if index == 0 and rank == 0:
                 weights += model.linear_bytes(s.hidden, s.vocab, "embedding")
-            if output_head and index == len(stages)-1:
+            if index == len(stages)-1:
                 weights += s.hidden*BF16 + model.linear_bytes(s.hidden, s.vocab//len(group), "lm_head")
             def kv(context):
                 return batch * shard.kv_bytes * sum(
-                    n * rank_tokens(context, s.window if kind == "sliding" else None, degree, rank % degree)
+                    n * rank_tokens(context, s.window if kind == "sliding" else None, cp, rank % cp)
                     for kind,n in counts.items())
             prompt_bytes[node] = kv(prompt)
             peak_by_chip[node] = (weights + kv(final_context)
@@ -548,14 +542,9 @@ def pipeline_schedule(profiles, transfers, first, end, cp, window, *, include_bo
     if first >= end:
         return (0.0, None, None, [0.0] * len(profiles[0][0]))
     stages = len(profiles[0][0])
-    cp_degrees = stage_context_degrees(cp, stages)
-    stage_profiles = []
-    attention_indices = {}
-    for fixed, full, sliding, attention in profiles:
-        models = attention if isinstance(attention, tuple) else (attention,) * stages
-        indices = [attention_indices.setdefault((degree, model), len(attention_indices))
-                   for degree, model in zip(cp_degrees, models)]
-        stage_profiles.append(tuple(zip(fixed, full, sliding, indices)))
+    attention_models = tuple(dict.fromkeys(profile[3] for profile in profiles))
+    stage_profiles = [(tuple(zip(fixed, full, sliding)), attention_models.index(attention))
+                      for fixed, full, sliding, attention in profiles]
     busy = [0.0] * stages
     stage_free = [0.0] * stages
     link_free = {}
@@ -576,16 +565,17 @@ def pipeline_schedule(profiles, transfers, first, end, cp, window, *, include_bo
                 keep_from = max(0, bisect_right(slots, (earliest, math.inf)) - 1)
                 del slots[:keep_from]
         sliding_context = min(window, context) if window else 1
-        attention_times = [(model.seconds((context + degree - 1) // degree),
-                            model.seconds((sliding_context + degree - 1) // degree))
-                           for degree, model in attention_indices]
+        full_slots = (context + cp - 1) // cp
+        sliding_slots = (sliding_context + cp - 1) // cp
+        attention_times = [(model.seconds(full_slots), model.seconds(sliding_slots))
+                           for model in attention_models]
         prior_done = done
-        for i, (stage_costs, (relay, feedback)) in enumerate(zip(stage_profiles, transfers)):
+        for i, ((stage_costs, attention_index), (relay, feedback)) in enumerate(zip(stage_profiles, transfers)):
             arrival = ready[i]
-            for stage, (fixed, full, sliding, attn) in enumerate(stage_costs):
+            a, b = attention_times[attention_index]
+            for stage, (fixed, full, sliding) in enumerate(stage_costs):
                 if boundary_wait is not None and stage:
                     boundary_wait[stage] += max(0.0, arrival - max(stage_free[stage], upstream_finish))
-                a, b = attention_times[attn]
                 duration = fixed + full*a + sliding*b
                 finish = max(arrival, stage_free[stage]) + duration
                 stage_free[stage] = finish
@@ -602,28 +592,15 @@ def pipeline_schedule(profiles, transfers, first, end, cp, window, *, include_bo
 
 
 def candidate(mode, model, workload, chip, net, *, include_handoff=False, attention_options=AttentionOptions(),
-              gemm_tile=GemmTile(), package_slice=None, microbatches=None):
-    topology = net.topology
-    package_modes = (mode if isinstance(mode, tuple) else (mode,) * net.devices)
-    name = mode if isinstance(mode, str) else "mixed"
+              gemm_tile=GemmTile()):
+    package_modes = [mode] * net.devices
     try:
-        if package_slice is not None:
-            groups, degree = package_stages(mode, model, topology)
-            layout = groups, degree, microbatches, split_contiguous(package_slice, len(groups))
-        elif net.devices > 1:
-            layout = multi_layout(package_modes, model, workload.batch_size, topology)
-        else:
-            layout = mode_layout(mode, model, workload.batch_size, topology)
+        layout = mode_layout(mode, model, workload.batch_size, net.topology, net.devices)
         stages, cp, mbs, layers = layout
-        cp_degrees = stage_context_degrees(cp, len(stages))
-        attention = {}
-        for m in set(mbs):
-            for group, degree in zip(stages, cp_degrees):
-                key = m, len(group), degree
-                if key not in attention:
-                    attention[key] = Shard(model, chip, net, group, degree, m, attention_options).attention()
+        attention = {m: Shard(model, chip, net, stages[0], cp, m, attention_options).attention()
+                     for m in set(mbs)}
     except ValueError as error:
-        return {"parallelism": name, "package_modes": list(package_modes),
+        return {"parallelism": mode, "package_modes": package_modes,
                 "status": "unsupported", "reason": str(error), "decode_latency_ms": None,
                 "decode_tps": None, "first_step_ms": None, "last_step_ms": None, "last_step_tps": None,
                 "microbatch_sizes": [], "tp_degree": None, "cp_degree": None, "pp_degree": None,
@@ -631,42 +608,36 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False, attent
                 "feedback_hops": None, "pcie_service_ms": None, "pcie_bytes": None,
                 **ATTENTION_METRICS, **BOUNDARY_METRICS, "stages": []}, None, None
     steps = workload.decode_steps
-    embedding = layers[0][0][0] == 1
-    output_head = layers[-1][-1][0] == len(model.spec.layers)
     peak, prompt_targets = placement(model, chip, net, layout, workload.batch_size,
-                                     workload.cached_context, workload.final_cache_context,
-                                     embedding=embedding, output_head=output_head)
+                                     workload.cached_context, workload.final_cache_context)
     forward, feedback = pipeline_paths(stages, net)
-    if package_slice is not None:
-        # The package receives the next group from the outer PCIe pipeline.
-        feedback = ()
     boundaries = tuple(boundary_sends(path, group, net) for path, group in zip(forward, stages[1:]))
     profiles, relays, work = {}, {}, {}
     kinds = tuple(dict.fromkeys(model.spec.layers))
     for m in set(mbs):
         fixed, full, sliding, blocks = [], [], [], []
-        for index, (group, degree) in enumerate(zip(stages, cp_degrees)):
-            shard = Shard(model, chip, net, group, degree, m, attention_options, gemm_tile)
+        for index, group in enumerate(stages):
+            shard = Shard(model, chip, net, group, cp, m, attention_options, gemm_tile)
             local = {kind: shard.block(kind) for kind in kinds if any(k == kind for _, k in layers[index])}
-            first = embedding and index == 0
-            prefix, suffix = shard.end_ops(first, output_head and index == len(stages)-1, first and len(group) > 1)
+            first = index == 0
+            prefix, suffix = shard.end_ops(first, index == len(stages)-1, first and len(group) > 1)
             duration = math.fsum(op.seconds for op in (*prefix, *suffix))
             duration += math.fsum(op.seconds for _,k in layers[index] for op in local[k])
             fixed.append(duration)
             sliding.append(sum(k=="sliding" for _,k in layers[index]))
             full.append(len(layers[index])-sliding[-1])
-            blocks.append((local, prefix, suffix, attention[m, len(group), degree]))
+            blocks.append((local, prefix, suffix, attention[m]))
         relays[m] = (tuple(boundary_transfer(sends, m * model.spec.hidden * BF16, chip, net)
                            for sends in boundaries),
                      net.transfer_path(feedback, m * INT32))
-        profiles[m] = (fixed, full, sliding, tuple(block[-1] for block in blocks))
+        profiles[m] = (fixed, full, sliding, attention[m])
         work[m] = blocks
     schedule = ([profiles[m] for m in mbs], [relays[m] for m in mbs],
                 workload.decode_contexts.start, workload.decode_contexts.stop, cp, model.spec.window)
     boundary_wait = [0.0] * len(stages)
     end, first, last, busy = pipeline_schedule(*schedule, boundary_wait=boundary_wait if forward else None)
     without_boundaries = (pipeline_schedule(*schedule, include_boundaries=False)[0]
-                          if steps and forward and package_slice is None else end)
+                          if steps and forward else end)
     bottleneck_chip = max(peak, key=peak.get)
     peak_gb = peak[bottleneck_chip]
     status = "not_run" if not steps else ("oom" if peak_gb > chip.hbm_gb else "ok")
@@ -681,9 +652,9 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False, attent
         pcie_s = sum(seconds for edge, seconds in services if net.is_pcie(edge)) * steps
         dma_s = sum(seconds for (a, b), seconds in services if a == b) * steps
         stage_metrics.append({"stage": i+1, "device": net.device(group[0]) + 1,
-                              "package_mode": package_modes[net.device(group[0])],
+                              "package_mode": mode,
                               "layer_start": layers[i][0][0], "layer_end": layers[i][-1][0],
-                              "tp_degree": len(group), "cp_degree": cp_degrees[i],
+                              "tp_degree": len(group), "cp_degree": cp,
                               "chiplets": [net.coordinates(node) for node in group],
                               "busy_ms": busy[i]*MS, "idle_ms": max(0,end-busy[i])*MS,
                               "weight_dequantization_simd_ms": dq_s*steps*MS,
@@ -700,24 +671,21 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False, attent
     feedback_pcie_s = sum(seconds for m in mbs for link, seconds in relays[m][1] if net.is_pcie(link))
     metrics = ATTENTION_METRICS.copy()
     if steps:
-        largest = [(attn, (workload.final_cache_context + degree - 1) // degree)
-                   for (m, _, degree), attn in attention.items() if m == max(mbs)]
-        final_attention, slots = max(largest, key=lambda pair: pair[0].seconds(pair[1]))
+        final_attention = attention[max(mbs)]
+        slots = (workload.final_cache_context + cp - 1) // cp
         service = final_attention.service(slots)
         metrics.update({f"last_full_attention_{key}_us": value for key, value in service.report(1e6).items()})
         metrics.update(last_full_attention_latency_us=final_attention.seconds(slots) * 1e6,
                        last_full_attention_bottleneck=service.bottleneck,
                        last_full_attention_kv_read_bytes=slots * final_attention.groups * final_attention.kv_bytes,
                        attention_peak_sram_bytes_per_pe=final_attention.peak_sram_bytes_per_pe)
-    tp_degrees = {len(stage) for stage in stages}
-    result = {"parallelism": name, "package_modes": list(package_modes),
+    result = {"parallelism": mode, "package_modes": package_modes,
             "status": status, "reason": None, "decode_latency_ms": end*MS,
             "decode_tps": workload.batch_size*steps/end if end else None,
             "first_step_ms": first*MS if first is not None else None,
             "last_step_ms": last*MS if last is not None else None,
             "last_step_tps": workload.batch_size/last if last else None,
-            "microbatch_sizes": list(mbs), "tp_degree": next(iter(tp_degrees)) if len(tp_degrees) == 1 else None,
-            "cp_degree": cp if isinstance(cp, int) else None,
+            "microbatch_sizes": list(mbs), "tp_degree": len(stages[0]), "cp_degree": cp,
             "pp_degree": len(stages), "peak_chiplet_gb": peak_gb, "peak_chiplet": net.coordinates(bottleneck_chip),
             "peak_device": net.device(bottleneck_chip) + 1,
             "pipeline_hops": list(map(len, forward)), "feedback_hops": len(feedback),
@@ -740,36 +708,10 @@ def choose_candidate(cases):
     return min(feasible or ran, key=order, default=None)
 
 
-def evaluate_package_slices(model, workload, chip, net, attention_options, gemm_tile):
-    layers = split_contiguous(tuple(enumerate(model.spec.layers, 1)), net.devices)
-    local_net = replace(net, devices=1)
-    mbs = multi_microbatches(workload.batch_size, net.topology, net.devices)
-    reports, selected_modes = [], []
-    for device, layer_slice in enumerate(layers, 1):
-        cases = [candidate(mode, model, workload, chip, local_net, package_slice=layer_slice,
-                           microbatches=mbs, attention_options=attention_options, gemm_tile=gemm_tile)
-                 for mode in MODES]
-        best = choose_candidate(cases)
-        selected_modes.append(best[0]["parallelism"] if best else None)
-        for trial, _, _ in cases:
-            fields = ("parallelism", "status", "reason", "decode_latency_ms", "decode_tps", "peak_chiplet_gb")
-            reports.append({"device": device, "layer_start": layer_slice[0][0], "layer_end": layer_slice[-1][0],
-                            **{key: trial[key] for key in fields},
-                            "selected_locally": best is not None and trial is best[0] and trial["status"] == "ok"})
-    return reports, tuple(selected_modes)
-
-
 def evaluate(model, workload, chip, net, *, include_handoff=False, attention_options=AttentionOptions(),
-             gemm_tile=GemmTile(), package_trials=None):
-    modes = list(MODES)
-    if 1 < net.devices <= len(model.spec.layers) and workload.decode_steps:
-        trials, local_choices = evaluate_package_slices(model, workload, chip, net, attention_options, gemm_tile)
-        if package_trials is not None:
-            package_trials.extend(trials)
-        if all(local_choices) and len(set(local_choices)) > 1:
-            modes.append(local_choices)
+             gemm_tile=GemmTile()):
     cases = [candidate(mode, model, workload, chip, net, include_handoff=include_handoff,
-                       attention_options=attention_options, gemm_tile=gemm_tile) for mode in modes]
+                       attention_options=attention_options, gemm_tile=gemm_tile) for mode in MODES]
     return [case[0] for case in cases], choose_candidate(cases)
 
 
@@ -810,7 +752,7 @@ def operation_rows(model, chip, workload, chosen, status):
     # Aggregate one stage's critical-rank service work across its micro-batches.
     counts = Counter(mbs)
     ledgers, attention_totals = {}, {}
-    for stage, (members, degree) in enumerate(zip(layers, stage_context_degrees(cp, len(layers)))):
+    for stage, members in enumerate(layers):
         mode_kinds = tuple(dict.fromkeys(k for _,k in members))
         for label, kind in [(f"stage_{stage+1}_input","embedding"), *[(k,k) for k in mode_kinds],
                             (f"stage_{stage+1}_output","output")]:
@@ -820,9 +762,9 @@ def operation_rows(model, chip, workload, chosen, status):
                 if label == kind:
                     ops = block[kind]
                     window = model.spec.window if kind == "sliding" else None
-                    key = (attention, degree, window)
+                    key = (attention, window)
                     if key not in attention_totals:
-                        slots = tuple(((min(context, window) if window else context) + degree - 1) // degree
+                        slots = tuple(((min(context, window) if window else context) + cp - 1) // cp
                                       for context in workload.decode_contexts)
                         service, elapsed, memory_calls = attention.aggregate(slots)
                         width = attention.rows * attention.width

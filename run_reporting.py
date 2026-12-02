@@ -162,13 +162,16 @@ def format_report(summary):
 
     if "parallelism_candidates" in summary:
         selected = summary["parallelism"] or "none"
-        lines.extend(("", f"Selected CASCADE parallelism: {selected.upper()}"))
+        label = ("Common CASCADE intra-package parallelism" if summary["system"]["decode_devices"] > 1
+                 else "Selected CASCADE parallelism")
+        lines.extend(("", f"{label}: {selected.upper()}"))
         for candidate in summary["parallelism_candidates"]:
             mode = candidate["parallelism"].upper()
             if candidate.get("reason"):
                 lines.append(f"  {mode:<6} UNSUPPORTED: {candidate['reason']}")
             else:
                 lines.append(f"  {mode:<6} {candidate['status'].upper():<8} "
+                             f"{display_number(candidate['decode_latency_ms'])} ms decode, "
                              f"{display_number(candidate['decode_tps'])} tokens/s, "
                              f"peak {display_number(candidate['peak_chiplet_gb'])} GB/chiplet")
                 if candidate.get("last_full_attention_latency_us") is not None:
@@ -177,10 +180,6 @@ def format_report(summary):
                 if candidate.get("pp_boundary_service_ms"):
                     lines.append(f"    PP boundary: {display_number(candidate['pp_boundary_service_ms'])} ms service, "
                                  f"{display_number(candidate['pp_boundary_exposed_ms'])} ms exposed")
-        for trial in summary.get("package_parallelism_candidates", []):
-            if trial["selected_in_system"]:
-                lines.append(f"  Package {trial['device']}, layers {trial['layer_start']}–{trial['layer_end']}: "
-                             f"{trial['parallelism'].upper()}")
     if summary.get("kv_handoff"):
         lines.append(f"PCIe KV handoff (ms): {display_number(summary['kv_handoff']['latency_ms'])}")
     lines.extend((

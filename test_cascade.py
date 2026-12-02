@@ -106,43 +106,46 @@ class CascadeTests(unittest.TestCase):
         self.assertEqual(summary["cascade_network"]["hop_ns"], 15)
         self.assertEqual(summary["system"]["pp_degree"], 2)
         candidates = {row["parallelism"]: row for row in summary["parallelism_candidates"]}
-        self.assertTrue(set(MODES) <= candidates.keys())
+        self.assertEqual(set(candidates), set(MODES))
         self.assertEqual([stage["device"] for stage in candidates["tp+pp"]["stages"]], [1]*4+[2]*4)
         self.assertEqual([stage["cp_degree"] for stage in candidates["tp+cp"]["stages"]], [2, 2])
         self.assertEqual(candidates["tp+cp"]["pp_degree"], 2)
         for row in candidates.values():
+            self.assertEqual(row["package_modes"], [row["parallelism"]] * 2)
             if row["status"] == "ok":
                 self.assertEqual(row["pcie_bytes"], 8 * (6 * 2880 * 2 + 5 * 4))
-        trials = summary["package_parallelism_candidates"]
-        self.assertEqual(len(trials), 8)
-        for device in (1, 2):
-            self.assertEqual({row["parallelism"] for row in trials if row["device"] == device}, set(MODES))
         chosen = min((r for r in candidates.values() if r["status"] == "ok"), key=lambda r: r["decode_latency_ms"])
         self.assertEqual(summary["system"]["package_modes"], chosen["package_modes"])
+        self.assertEqual(summary["decode"]["latency_ms"], chosen["decode_latency_ms"])
         self.assertGreater(slower["decode"]["latency_ms"], summary["decode"]["latency_ms"])
 
-    def test_multi_package_cascade_can_mix_tp_and_cp(self):
+    def test_multi_package_cascade_selects_one_common_mode(self):
         workload = Workload(None, None, 2, 2_000)
         summary, rows = simulate(workload, devices=2, expert_routing="max-distinct")
-        self.assertEqual(summary["parallelism"], "mixed")
-        self.assertEqual(summary["system"]["package_modes"], ["tp+cp", "tp"])
-        winner = next(row for row in summary["parallelism_candidates"] if row["parallelism"] == "mixed")
+        self.assertEqual(summary["parallelism"], "tp+cp")
+        self.assertEqual(summary["system"]["package_modes"], ["tp+cp", "tp+cp"])
+        candidates = summary["parallelism_candidates"]
+        self.assertEqual([row["parallelism"] for row in candidates], list(MODES))
+        winner = min((row for row in candidates if row["status"] == "ok"), key=lambda row: row["decode_latency_ms"])
+        self.assertEqual(winner["parallelism"], summary["parallelism"])
         self.assertEqual([(s["layer_start"], s["layer_end"]) for s in winner["stages"]], [(1, 18), (19, 36)])
+        self.assertEqual([s["package_mode"] for s in winner["stages"]], ["tp+cp", "tp+cp"])
         attention = {row["layer"]: row for row in rows if row["operation"] == "gqa_attention"
                      and row["layer_type"] == "full"}
         before = next(row for layer, row in attention.items() if layer <= 18)
         after = next(row for layer, row in attention.items() if layer > 18)
         self.assertEqual(before["kv_read_bytes"], 2 * 256 * 1_001)
-        self.assertEqual(after["kv_read_bytes"], 2 * 256 * 2_001)
+        self.assertEqual(after["kv_read_bytes"], 2 * 256 * 1_001)
 
-    def test_multi_package_dse_reports_unsupported_local_pp_and_oom(self):
+    def test_multi_package_dse_reports_unsupported_pp_and_oom(self):
         summary, _ = simulate(Workload(None, None, 8, 25_000), devices=3, gpu_overrides={"hbm_gb": 1})
         self.assertEqual(summary["status"], "oom")
+        self.assertIsNone(summary["parallelism"])
         self.assertIsNone(summary["system"]["package_modes"])
-        self.assertTrue(summary["system"]["estimated_package_modes"])
-        pp = [row for row in summary["package_parallelism_candidates"] if row["parallelism"] == "pp"]
-        self.assertEqual(len(pp), 3)
-        self.assertTrue(all(row["status"] == "unsupported" for row in pp))
+        self.assertEqual(summary["system"]["estimated_package_modes"], [summary["estimated_parallelism"]] * 3)
+        pp = next(row for row in summary["parallelism_candidates"] if row["parallelism"] == "pp")
+        self.assertEqual(pp["status"], "unsupported")
+        self.assertEqual(pp["package_modes"], ["pp"] * 3)
 
     def test_rubin_tp_shards_kv_and_times_decode_collectives(self):
         workload = Workload(128, 135, 8)
