@@ -1,4 +1,4 @@
-"""Single-GPU analytical latency and energy model. Run with --help for options."""
+"""GPU and CASCADE analytical latency and energy model. Run with --help for options."""
 
 import argparse
 import csv
@@ -10,6 +10,8 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from cascade_backend import Network, evaluate, operation_rows
+from cascade_topology import BRIDGES, CHIPLETS, EDGES, coordinates
 from model_profiles import COMPUTE_PRECISIONS, DEFAULT_MODEL, MODEL_PROFILES, STORED_PRECISIONS, Model
 from run_reporting import create_run_directory, format_report, run_name
 
@@ -361,15 +363,56 @@ def phase_metrics(tokens, latency_ms, watts):
     }
 
 
+PRECISION_PRESETS = ("bf16", "original")
+CASCADE_CHIPLET = GPU(tensor_tflops=22, vector_tops=.256, hbm_tbps=2.75, hbm_gb=24,
+                      prefill_power_w=2300, decode_power_w=1052, reserve_gb=.125)
+
+
+def resolve_model(model_name, precision=None, stored_precision=None, compute_precision=None,
+                  kv_cache_stored_precision=None, kv_cache_compute_precision=None,
+                  expert_routing="expected"):
+    if precision is not None and precision not in PRECISION_PRESETS:
+        raise ValueError(f"Unsupported precision preset: {precision}")
+    if precision is not None:
+        stored_precision = None if precision == "original" else "bf16"
+        compute_precision = kv_cache_stored_precision = kv_cache_compute_precision = None
+    else:
+        stored_precision = stored_precision or "bf16"
+    return Model(MODEL_PROFILES[model_name], stored_precision, compute_precision,
+                 kv_cache_stored_precision or "bf16", kv_cache_compute_precision, expert_routing)
+
+
+def cascade_memory(prefill_memory, chip, best):
+    peak = best["peak_chiplet_gb"] if best else None
+    phases = [phase for phase in prefill_memory["oom_phases"] if phase == "prefill"]
+    if best and best["status"] == "oom":
+        phases.append("decode")
+    return {
+        "capacity_gb": chip.hbm_gb,
+        "peak_estimate_gb": peak,
+        "peak_chiplet": best["peak_chiplet"] if best else None,
+        "package_capacity_gb": chip.hbm_gb * len(CHIPLETS),
+        "prefill_peak_estimate_gb": prefill_memory["prefill_peak_estimate_gb"],
+        "prefill_capacity_gb": prefill_memory["capacity_gb"],
+        "oom_phases": phases,
+        "shortfall_gb": max(0, (peak or 0) - chip.hbm_gb,
+                            prefill_memory["prefill_peak_estimate_gb"] - prefill_memory["capacity_gb"]),
+    }
+
+
 def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b",
              accelerator="rubin", stored_precision=None, compute_precision=None,
-             kv_cache_stored_precision="bf16", kv_cache_compute_precision=None, gpu_overrides=None):
-    model = Model(MODEL_PROFILES[model_name], stored_precision, compute_precision,
-                  kv_cache_stored_precision, kv_cache_compute_precision)
+             kv_cache_stored_precision=None, kv_cache_compute_precision=None, gpu_overrides=None,
+             precision=None, expert_routing="expected", cascade_network=Network()):
+    model = resolve_model(model_name, precision, stored_precision, compute_precision,
+                          kv_cache_stored_precision, kv_cache_compute_precision, expert_routing)
     if workload.final_seq_len > model.spec.max_context:
         raise ValueError(f"{model.spec.name} supports up to {model.spec.max_context:,} context tokens")
-    profile = GPU_PROFILES[accelerator]
-    preset = profile.configure(model.compute_precision)
+    cascade = accelerator == "cascade"
+    profile = GPU_PROFILES["rubin" if cascade else accelerator]
+    if cascade and (model.compute_precision != "bf16" or model.kv_cache_compute_precision != "bf16"):
+        raise ValueError("CASCADE tensor compute and KV cache compute both require BF16")
+    preset = CASCADE_CHIPLET if cascade else profile.configure(model.compute_precision)
     gpu = preset if gpu is None else gpu
     if gpu_overrides:
         gpu = replace(gpu, **gpu_overrides)
@@ -378,31 +421,73 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
         kv_rate = gpu.tensor_tflops
     if gpu.kv_cache_tensor_tflops is None:
         gpu = replace(gpu, kv_cache_tensor_tflops=kv_rate)
-    memory = capacity(workload, gpu, options, model)
-    status = "oom" if memory["oom_phases"] else "ok"
-    prefill = breakdown("prefill", simulate_prefill(workload, gpu, options, model), model)
-    decode_table, first_ms, last_ms = simulate_decode(workload, gpu, model)
-    decode = breakdown("decode", decode_table, model)
+    prefill_gpu = (replace(profile.configure(model.compute_precision), prefill_power_w=gpu.prefill_power_w)
+                   if cascade else gpu)
+    memory = capacity(workload, prefill_gpu, options, model)
+    prefill = breakdown("prefill", simulate_prefill(workload, prefill_gpu, options, model), model)
     prefill_ms = math.fsum(row["latency_ms"] for row in prefill)
-    decode_ms = math.fsum(row["latency_ms"] for row in decode)
     steps = workload.decode_steps
     batch = workload.batch_size
     generated = batch * workload.generated_per_request
+    cascade_report = {}
+    handoff_ms = handoff_j = 0.0
+    if cascade:
+        candidates, chosen = evaluate(model, workload, gpu, cascade_network)
+        best = chosen[0] if chosen else None
+        memory = cascade_memory(memory, gpu, best)
+        feasible = best and not memory["oom_phases"]
+        decode_ms, first_ms, last_ms = ((best["decode_latency_ms"], best["first_step_ms"], best["last_step_ms"])
+                                       if best else (0.0, None, None))
+        status = "oom" if memory["oom_phases"] else "ok"
+        decode = operation_rows(model, gpu, workload, chosen, status)
+        path = best["handoff"] if best else None
+        if path:
+            handoff_ms = path["latency_ms"]
+            handoff_j = handoff_ms / MS * (gpu.prefill_power_w + gpu.decode_power_w)
+            path = {**path, "energy_j": handoff_j}
+        cascade_report = {
+            "parallelism": best["parallelism"] if feasible else None,
+            "estimated_parallelism": best["parallelism"] if best else None,
+            "parallelism_candidates": candidates,
+            "kv_handoff": path,
+            "cascade_network": {
+                **asdict(cascade_network),
+                "hosts": [coordinates(node) for node in cascade_network.hosts],
+                "physical_links": len(EDGES),
+                "physical_edges": [(coordinates(a), coordinates(b)) for a, b in sorted(EDGES)],
+                "pipeline_bridges": [(coordinates(a), coordinates(b)) for a, b in BRIDGES],
+            },
+            "breakdown_accounting": "critical-rank service time; decode latency is pipeline makespan",
+        }
+        for row in prefill:
+            row.update(weight_dequantization_simd_ms=0, d2d_ms=0)
+    else:
+        decode_table, first_ms, last_ms = simulate_decode(workload, gpu, model)
+        decode = breakdown("decode", decode_table, model)
+        decode_ms = math.fsum(row["latency_ms"] for row in decode)
+    status = "oom" if memory["oom_phases"] else "ok"
     prefill_metrics = phase_metrics(batch * workload.input_seq_len, prefill_ms, gpu.prefill_power_w)
     decode_metrics = phase_metrics(batch * steps, decode_ms, gpu.decode_power_w)
-    total_s = (prefill_ms + decode_ms) / MS
-    total_j = prefill_metrics["energy_j"] + decode_metrics["energy_j"]
+    total_s = (prefill_ms + handoff_ms + decode_ms) / MS
+    total_j = prefill_metrics["energy_j"] + handoff_j + decode_metrics["energy_j"]
     rows = prefill + decode
     for row in rows:
         row["run_status"] = status
     return {
         "model": model.spec.name,
         "accelerator": accelerator,
-        "gpu_profile": profile.name,
+        "gpu_profile": "CASCADE (Rubin prefill)" if cascade else profile.name,
+        **cascade_report,
         "status": status,
-        "precision": model.precision_report(),
+        "precision": {"preset": precision or ("custom" if any(x is not None for x in (
+            stored_precision, compute_precision, kv_cache_stored_precision, kv_cache_compute_precision))
+            else "bf16"), **model.precision_report()},
+        "expert_routing": expert_routing,
         "workload": asdict(workload),
-        "gpu_parameters": asdict(gpu),
+        "gpu_parameters": asdict(gpu) if not cascade else {
+            **asdict(gpu), "chiplets": len(CHIPLETS), "parameter_scope": "per chiplet except phase power",
+            "prefill_gpu": "rubin",
+        },
         "model_options": asdict(options),
         "memory": memory,
         "prefill": {
@@ -440,6 +525,18 @@ def write_reports(directory, summary_json, rows):
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "summary.json").write_text(summary_json + "\n", encoding="utf-8")
     write_csv(directory / "operation_breakdown.csv", rows)
+    summary = json.loads(summary_json)
+    if "parallelism_candidates" in summary:
+        candidates = summary["parallelism_candidates"]
+        write_csv(directory / "parallelism_candidates.csv", [
+            {**{k: v for k, v in candidate.items() if k not in ("stages", "handoff")},
+             "selected": candidate["parallelism"] == summary["parallelism"]}
+            for candidate in candidates
+        ])
+        write_csv(directory / "cascade_stages.csv", [
+            {"parallelism": candidate["parallelism"], **stage}
+            for candidate in candidates for stage in candidate["stages"]
+        ])
     layers = layer_breakdown(rows)
     write_csv(directory / "layer_breakdown.csv", layers)
     return layers
@@ -464,16 +561,29 @@ def layer_breakdown(rows):
     ]
 
 
+def chiplet_coordinate(value):
+    try:
+        row, col = (int(part) for part in value.split(","))
+        if 1 <= row <= 4 and 1 <= col <= 4:
+            return (row-1)*4+col-1
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("Use a chiplet coordinate ROW,COL with both values from 1 to 4")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=str.lower, choices=MODEL_PROFILES, default="gpt-oss-120b")
-    parser.add_argument("--accelerator", "--gpu", type=str.lower, choices=GPU_PROFILES, default="rubin")
+    parser.add_argument("--accelerator", "--gpu", type=str.lower, choices=(*GPU_PROFILES, "cascade"), default="rubin")
+    parser.add_argument("--precision", choices=PRECISION_PRESETS,
+                        help="Explicit preset takes priority over all individual precision flags (default: BF16)")
+    parser.add_argument("--expert-routing", choices=("expected", "max-distinct"), default="expected")
     parser.add_argument("--stored-precision", type=str.lower, choices=STORED_PRECISIONS,
                         help="Override the model's matrix weight storage")
     parser.add_argument("--compute-precision", type=str.lower, choices=COMPUTE_PRECISIONS,
                         help="Override tensor compute precision (default: bf16)")
     parser.add_argument("--kv-cache-stored-precision", type=str.lower, choices=STORED_PRECISIONS,
-                        default="bf16", help="Weight-independent KV cache storage format (default: bf16)")
+                        help="Weight-independent KV cache storage format (default: bf16)")
     parser.add_argument("--kv-cache-compute-precision", type=str.lower, choices=COMPUTE_PRECISIONS,
                         help="Tensor precision for QK and AV matmuls (defaults to --compute-precision)")
     parser.add_argument("--input-seq-len", required=True, type=int, help="Prompt tokens per request")
@@ -492,6 +602,12 @@ def main():
     settings.add_argument("--prefill-chunk-size", type=int, default=Options.prefill_chunk_size)
     settings.add_argument("--prefill-query-tile", type=int, default=Options.prefill_query_tile)
     settings.add_argument("--overlap-prefill-kv-write", action="store_true")
+    network = parser.add_argument_group("CASCADE links")
+    network.add_argument("--d2d-gbps", type=float, default=128)
+    network.add_argument("--pcie-gbps", type=float, default=128)
+    network.add_argument("--d2d-hop-ns", type=float, default=0)
+    network.add_argument("--host-chiplets", nargs=2, type=chiplet_coordinate, default=Network.hosts,
+                         metavar="ROW,COL", help="Two CASCADE PCIe ingress chiplets (default: 2,1 and 3,1)")
     hardware = parser.add_argument_group("accelerator profile overrides")
     for field in asdict(GPU()):
         hardware.add_argument("--" + field.replace("_", "-"), type=float)
@@ -504,7 +620,7 @@ def main():
             except ModuleNotFoundError as error:
                 if error.name == "matplotlib":
                     raise ValueError(
-                        '--plots requires matplotlib. Install it with python3 -m pip install "matplotlib>=3.6".'
+                        "--plots requires Matplotlib. Install dependencies with python3 -m pip install -r requirements.txt."
                     ) from error
                 raise
         workload = Workload(args.input_seq_len, args.final_seq_len, args.batch_size)
@@ -516,7 +632,10 @@ def main():
                                  compute_precision=args.compute_precision,
                                  kv_cache_stored_precision=args.kv_cache_stored_precision,
                                  kv_cache_compute_precision=args.kv_cache_compute_precision,
-                                 gpu_overrides=gpu_overrides)
+                                 gpu_overrides=gpu_overrides,
+                                 precision=args.precision, expert_routing=args.expert_routing,
+                                 cascade_network=Network(args.d2d_gbps, args.pcie_gbps, args.d2d_hop_ns,
+                                                         tuple(args.host_chiplets)))
         directory = create_run_directory(started_at, args.run_name, args.runs_dir, args.out_dir)
         try:
             summary["run"] = {

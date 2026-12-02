@@ -95,7 +95,7 @@ class ModelTests(unittest.TestCase):
     def test_capacity_counts_written_tokens_and_reports_oom(self):
         summary, _ = sim.simulate(sim.Workload(8192, 100_000, 8))
         self.assertEqual(summary["memory"]["final_kv_cache_gb"], model.cache_bytes(8, 99_999) / 1e9)
-        oom, rows = sim.simulate(sim.Workload(8192, 100_000, 128))
+        oom, rows = sim.simulate(sim.Workload(1024, 100_000, 32))
         self.assertEqual(oom["status"], "oom")
         self.assertEqual(oom["memory"]["oom_phases"], ["decode"])
         self.assertGreater(oom["memory"]["shortfall_gb"], 0)
@@ -111,7 +111,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual({row["layer"] for row in qwen_rows if isinstance(row["layer"], int)},
                          set(range(1, 49)))
         self.assertTrue(any(row["operation"] == "qk_rms_norm" for row in qwen_rows))
-        glm, glm_rows = sim.simulate(workload, model_name="glm-4.5-air")
+        glm, glm_rows = sim.simulate(workload, model_name="glm-4.5-air", precision="original")
         self.assertEqual(glm["precision"]["stored_precision_by_component"]["attention"], "fp8")
         self.assertEqual(glm["precision"]["stored_precision_by_component"]["lm_head"], "bf16")
         ops = {(row["layer"], row["operation"]) for row in glm_rows}
@@ -123,7 +123,7 @@ class ModelTests(unittest.TestCase):
 
     def test_storage_changes_hbm_and_compute_selects_device_rate(self):
         workload = sim.Workload(128, 130, 1)
-        baseline, _ = sim.simulate(workload, accelerator="h100")
+        baseline, _ = sim.simulate(workload, accelerator="h100", precision="original")
         changed, _ = sim.simulate(workload, accelerator="h100",
                                   stored_precision="bf16", compute_precision="fp8")
         self.assertEqual(baseline["status"], "ok")

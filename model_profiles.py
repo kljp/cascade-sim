@@ -95,8 +95,11 @@ class Model:
     compute_precision: str | None = None
     kv_cache_stored_precision: str = "bf16"
     kv_cache_compute_precision: str | None = None
+    expert_routing: str = "expected"
 
     def __post_init__(self):
+        if self.expert_routing not in ("expected", "max-distinct"):
+            raise ValueError(f"Unsupported expert routing: {self.expert_routing}")
         if self.stored_precision is not None and self.stored_precision not in STORED_PRECISIONS:
             raise ValueError(f"Unsupported stored precision: {self.stored_precision}")
         compute = self.spec.default_compute if self.compute_precision is None else self.compute_precision
@@ -282,6 +285,8 @@ class Model:
         )
 
     def expected_active_experts(self, rows):
+        if self.expert_routing == "max-distinct":
+            return min(self.spec.experts, rows * self.spec.top_k)
         return -self.spec.experts * expm1(rows * log1p(-self.spec.top_k / self.spec.experts))
 
     def ffn(self, prefix, rows, width, component, matrices=1, bias=False):

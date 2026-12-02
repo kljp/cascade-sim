@@ -74,7 +74,7 @@ def operation_figure(rows, phases):
         axis.bar_label(bars, fmt="%.1f%%", padding=4, fontsize=9)
         axis.invert_yaxis()
         axis.set_title(f"{phase.capitalize()} — {total:,.2f} ms")
-        axis.set_xlabel("Share of phase latency (%)")
+        axis.set_xlabel("Share of modeled operation time (%)")
         axis.margins(x=0.15)
         axis.grid(axis="x", alpha=0.22)
         axis.set_axisbelow(True)
@@ -115,8 +115,67 @@ def write_plots(directory, summary, rows, layers):
         "operation_breakdown.svg": operation_figure(rows, phases),
         "layer_breakdown.svg": layer_figure(layers, phases),
     }
+    if "parallelism_candidates" in summary:
+        charts["parallelism_dse.svg"] = parallelism_figure(
+            summary["parallelism_candidates"], summary["parallelism"])
     with rc_context({"svg.fonttype": "none"}):
         for filename, figure in charts.items():
             if summary["status"] == "oom":
                 figure.suptitle(f"{figure.get_suptitle()}\nOOM — estimates assume sufficient HBM")
             figure.savefig(directory / filename)
+
+
+DSE_COLORS = {"tp": "#2563eb", "pp": "#c16612", "tp+cp": "#087e78", "tp+pp": "#8561c5"}
+
+
+def write_dse_plot(directory, results, modes):
+    models = tuple(dict.fromkeys(row["model"] for row in results))
+    lengths = tuple(dict.fromkeys(row["final_seq_len"] for row in results))
+    figure = Figure(figsize=(3.6 * len(lengths), 3.0 * len(models) + .8), layout="constrained")
+    figure.suptitle("CASCADE parallelism DSE | Final sequence length")
+    axes = figure.subplots(len(models), len(lengths), squeeze=False, sharey="row")
+    for r, model in enumerate(models):
+        for c, length in enumerate(lengths):
+            axis = axes[r, c]
+            points = [row for row in results if row["model"] == model and row["final_seq_len"] == length]
+            batches = [row["batch_size"] for row in points]
+            for mode in modes:
+                candidates = [next(k for k in row["candidates"] if k["parallelism"] == mode) for row in points]
+                values = [k["decode_tps"] if k["status"] == "ok" else float("nan") for k in candidates]
+                axis.plot(batches, values, marker="o", markersize=4, color=DSE_COLORS[mode], label=mode.upper())
+            axis.scatter(batches, [row["decode_tps"] if row["status"] == "ok" else float("nan")
+                                   for row in points], marker="*", s=75, color="#111827",
+                         zorder=4, label="DSE selected")
+            for row in points:
+                if row["status"] == "oom":
+                    axis.annotate("OOM", (row["batch_size"], 0), xytext=(0, 5), textcoords="offset points",
+                                  ha="center", fontsize=7, color="#991b1b")
+            axis.set_xscale("log", base=2)
+            axis.set_xticks(batches, labels=batches)
+            axis.set_ylim(bottom=0)
+            axis.grid(alpha=.22)
+            if r == 0:
+                axis.set_title(f"{length:,} tokens")
+            if c == 0:
+                axis.set_ylabel(f"{model}\nDecode tokens/s")
+            if r == len(models)-1:
+                axis.set_xlabel("Batch size")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    axes[-1, -1].legend(handles, labels, loc="upper right", fontsize=7, framealpha=.88)
+    with rc_context({"svg.fonttype": "none"}):
+        figure.savefig(directory / "parallelism_dse.svg")
+
+
+def parallelism_figure(candidates, selected):
+    figure = Figure(figsize=(7.8, 3.8), layout="constrained")
+    axis = figure.subplots()
+    figure.suptitle("CASCADE parallelism candidates")
+    colors = [DSE_COLORS[c["parallelism"]] if c["status"] == "ok" else "#d4d4d4" for c in candidates]
+    bars = axis.bar([c["parallelism"].upper() for c in candidates],
+                    [c["decode_tps"] if c["status"] == "ok" else 0 for c in candidates], color=colors)
+    labels = [f"{c['decode_tps']:,.1f}" + (" selected" if c["parallelism"] == selected else "")
+              if c["status"] == "ok" else c["status"].upper() for c in candidates]
+    axis.bar_label(bars, labels=labels, padding=4)
+    axis.set_ylabel("Decode tokens/s")
+    axis.margins(y=.2)
+    return figure

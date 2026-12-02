@@ -1,19 +1,31 @@
 # CASCADE Analytical Simulator
 
-Estimate prefill and decode latency, throughput, energy efficiency, and HBM capacity for three MoE models on a single GPU. Runs on a CPU with Python 3.10 or later and the standard library.
+Estimate prefill and decode latency, throughput, energy efficiency, and HBM capacity for three MoE models on one GPU or one 16-chiplet CASCADE package. The simulator runs on a CPU.
 
-## Quick start
+## Installation
+
+Use Python 3.10 or later. Install all dependencies, including Matplotlib, from [`requirements.txt`](requirements.txt).
 
 ```bash
 git clone https://github.com/kljp/cascade-sim.git
 cd cascade-sim
+python3 -m pip install -r requirements.txt
+```
+
+## Quick start
+
+Run CASCADE with the GPT-OSS-120B, batch 32, final-length 25,000 point from the Figure 12 sweep. The input is 1,024 tokens, and the run uses BF16 and maximum-distinct expert routing.
+
+```bash
 python3 cascade_sim.py \
   --model gpt-oss-120b \
-  --accelerator rubin \
-  --input-seq-len 8192 \
-  --final-seq-len 100000 \
-  --batch-size 8 \
-  --run-name rubin-b8 \
+  --accelerator cascade \
+  --input-seq-len 1024 \
+  --final-seq-len 25000 \
+  --batch-size 32 \
+  --expert-routing max-distinct \
+  --run-name cascade-b32 \
+  --plots \
   --output-format text
 ```
 
@@ -25,19 +37,22 @@ python3 cascade_sim.py \
 
 ### Models, accelerators, and precision
 
-| `--model` | Default weight storage | Default compute |
+Omitting precision flags uses BF16 for stored weights, tensor compute, and KV cache storage and compute. An explicit `--precision bf16` forces BF16 for all four settings. An explicit `--precision original` forces the model profile below. Either explicit preset overrides individual weight and KV precision flags regardless of argument order. To apply individual overrides, omit `--precision`.
+
+| `--model` | Original weight storage | Original compute |
 | --- | --- | --- |
 | `gpt-oss-120b` (default) | MXFP4 expert matrices, BF16 other weights | BF16 |
 | `qwen3-30b-a3b` | BF16 | BF16 |
 | `glm-4.5-air` | FP8 attention and FFN matrices, BF16 embedding, router, and LM head | BF16 |
 
-Qwen3 supports the extended YaRN context for long-sequence analysis. The GLM profile uses the FP8 checkpoint's weight formats and includes its first dense FFN and one shared expert per MoE layer. It models standard autoregressive decoding. [GPT-OSS configuration](https://huggingface.co/openai/gpt-oss-120b/blob/main/config.json) · [Qwen3 model card](https://huggingface.co/Qwen/Qwen3-30B-A3B) · [GLM FP8 configuration](https://huggingface.co/zai-org/GLM-4.5-Air-FP8/blob/main/config.json)
+Original profiles use BF16 for KV cache storage and compute. Qwen3 supports the extended YaRN context for long-sequence analysis. The GLM profile uses the FP8 checkpoint's weight formats and includes its first dense FFN and one shared expert per MoE layer. It models standard autoregressive decoding. [GPT-OSS configuration](https://huggingface.co/openai/gpt-oss-120b/blob/main/config.json) · [Qwen3 model card](https://huggingface.co/Qwen/Qwen3-30B-A3B) · [GLM FP8 configuration](https://huggingface.co/zai-org/GLM-4.5-Air-FP8/blob/main/config.json)
 
-| `--accelerator` | GPU | BF16 / FP8 / FP4 dense TFLOPS | HBM bandwidth / capacity | Power |
+| `--accelerator` | Accelerator | BF16 / FP8 / FP4 dense TFLOPS | HBM bandwidth / capacity | Power |
 | --- | --- | ---: | --- | ---: |
 | `rubin` (default) | Rubin | 4,000 / 17,500 / 35,000 | 22 TB/s / 288 GB | 2,300 W |
 | `blackwell` | Blackwell B200 SXM | 2,250 / 4,500 / 9,000 | 8 TB/s / 180 GB | 1,000 W |
 | `h100` | H100 SXM | 989.5 / 1,979 / unavailable | 3.35 TB/s / 80 GB | 700 W |
+| `cascade` | CASCADE (16 cHBM chiplets) | 352 / unavailable / unavailable | 44 TB/s / 384 GB | 1,052 W |
 
 Sources: [CASCADE paper, Table 2](https://arxiv.org/html/2611.40808v1) · [NVIDIA HGX](https://www.nvidia.com/en-us/data-center/hgx/) · [HGX B200](https://docs.nvidia.com/reference-architectures/hgx-ai-factory-h100-h200-b200/components) · [Dense B200 rates](https://docs.cloud.google.com/compute/docs/gpus) · [NVIDIA H100](https://www.nvidia.com/en-us/data-center/h100/)
 
@@ -45,6 +60,8 @@ Sources: [CASCADE paper, Table 2](https://arxiv.org/html/2611.40808v1) · [NVIDI
 - `--compute-precision bf16|fp16|fp8|fp4` sets the default tensor compute precision. FP16 uses the BF16 rate. FP4 uses the GPU's NVFP4 rate where available.
 - `--kv-cache-stored-precision bf16|fp16|fp8|mxfp4` controls persistent K/V capacity and HBM traffic independently of weight storage. It defaults to BF16. FP8 includes one FP32 scale per head vector, and MXFP4 includes one byte per 32 values.
 - `--kv-cache-compute-precision bf16|fp16|fp8|fp4` controls the QK and AV matmuls and defaults to the resolved `--compute-precision`. Precision conversions are estimated as vector work. Staged K/V and other activation buffers remain in BF16. In prefill and sliding-window decode, attention can read newly projected K/V from staging while reading older entries in the cache format.
+
+CASCADE supports BF16 tensor compute. Its other weight and KV storage formats incur SIMD conversion costs. Use `--expert-routing max-distinct` for the paper's synthetic routing or `expected` for the uniform expected distinct count.
 
 Use `--help` to list hardware overrides and model options. Useful options include:
 
@@ -64,31 +81,51 @@ Each run saves its own results under `results/<UTC-timestamp>_<run-name>/`. Omit
 | `summary.json` | Run ID and UTC start time, effective model and GPU settings, precision by component, OOM status, stage metrics, and estimated HBM use |
 | `operation_breakdown.csv` | Phase and layer breakdown by operation, including latency, FLOPs, HBM traffic, and bottlenecks |
 | `layer_breakdown.csv` | Totals for each Transformer layer, the embedding, and the output head |
+| `parallelism_candidates.csv` | CASCADE's four mode results and selected mode |
+| `cascade_stages.csv` | CASCADE stage busy and idle time, collective and boundary service time, peak local HBM, and weight dequantization SIMD time |
 
-Prefill throughput counts input tokens across the batch. Prefill also produces the first generated token, and decode throughput counts subsequent generated tokens. End-to-end throughput counts all generated tokens. Tokens/J uses the configured phase power. The [example reports](example_output/) reproduce the quick-start workload.
+Prefill throughput counts input tokens across the batch. Prefill also produces the first generated token, and decode throughput counts subsequent generated tokens. End-to-end throughput counts all generated tokens. Tokens/J uses the configured phase power. The [example reports](example_output/) use the same BF16 workload on Rubin.
 
 If the estimated peak exceeds HBM capacity, the run completes with `status: "oom"`. The report lists the affected phases and the capacity shortfall. CSVs mark the run as OOM, and SVGs label performance as estimates assuming sufficient HBM.
 
 ### Save charts
 
-Install the optional plotting dependency with `python3 -m pip install "matplotlib>=3.6"`, then add `--plots` to the run command.
+Use `--plots` to save the following charts for an individual run.
 
 | SVG | Contents |
 | --- | --- |
 | `phase_metrics.svg` | Prefill, decode, and end-to-end latency, throughput, and tokens/J |
-| `operation_breakdown.svg` | Latency shares of the eight largest operations in each phase and the sum of the rest |
-| `layer_breakdown.svg` | Per-layer latency with separate colors for full and sliding-window attention |
+| `operation_breakdown.svg` | Service-time shares of the eight largest operations in each phase and the sum of the rest |
+| `layer_breakdown.svg` | Per-layer service time with separate colors for full and sliding-window attention |
+| `parallelism_dse.svg` | CASCADE's four mode results for this workload |
+
+## CASCADE execution and Figure 12 sweep
+
+A CASCADE run evaluates TP16, PP16, TP+CP, and TP4+PP4. It selects the feasible mode with the shortest full decode duration, with TP+PP preferred on an exact tie. It schedules every decode step and measures through completion of the last micro-batch. TP+CP uses TP8/CP2 for GPT-OSS and GLM, and TP4/CP4 for Qwen3 attention. Results include peak capacity per chiplet and both full-run and last-step decode throughput.
+
+CASCADE uses the 20 physical links in the four local 2x2 rings and their four group bridges. Each direction has 128 GB/s. Rubin performs prefill, and the PCIe KV handoff is reported separately and included end to end. The default ingress chiplets are assumed to be `(2,1)` and `(3,1)` and can be changed with `--host-chiplets ROW,COL ROW,COL`. In CASCADE runs, throughput and capacity overrides apply per chiplet, except the phase power values. Link bandwidth and latency are configurable.
+
+To sweep Figure 12's three models, six batch sizes (1, 2, 4, 8, 16, 32), and four **final sequence lengths** (12,500, 25,000, 50,000, 100,000):
+
+```bash
+python3 cascade_dse.py
+```
+
+The sweep defaults to BF16, maximum-distinct expert routing, and 1,024 prompt tokens. It prints all 72 selections and saves `dse_summary.json`, `dse_results.csv` (288 candidate rows), and `parallelism_dse.svg`. The chart plots average decode TPS over the full generation interval and leaves OOM candidates as gaps. The data also includes last-step TPS. Use `--precision original` for the model's original storage formats. [CASCADE paper, Figure 12 and Section 6](https://arxiv.org/html/2611.40808v1)
 
 ## Estimation method
 
 Operation latency is the maximum of compute time and HBM transfer time, plus optional launch overhead. The default settings use dense peak rates and fixed phase power. Capacity includes resident weights, KV cache, an activation workspace estimate, and a configurable HBM reserve.
+
+CASCADE analytically estimates critical-rank operation costs and schedules stage and boundary-link availability across micro-batches. The raw operation times are service times and can overlap across stages. The decode summary uses the pipeline makespan. The PCIe handoff assumes streaming, with completion limited by the largest of its PCIe, D2D, and HBM write costs. Handoff energy uses both accelerators' configured power. The estimates use peak resource rates and configurable hop latency.
 
 ## Source and tests
 
 - [`cascade_sim.py`](cascade_sim.py) contains the CLI, timing model, and report generation.
 - [`model_profiles.py`](model_profiles.py) defines the model architectures, operations, precision, and memory traffic.
 - [`run_reporting.py`](run_reporting.py) handles run naming and terminal reports. [`run_plots.py`](run_plots.py) generates the optional SVGs.
-- [`test_simulator.py`](test_simulator.py) checks timing, capacity, and report accounting.
+- [`cascade_backend.py`](cascade_backend.py) models rank work and pipelines. [`cascade_topology.py`](cascade_topology.py) defines physical D2D links.
+- [`test_simulator.py`](test_simulator.py) and [`test_cascade.py`](test_cascade.py) check timing, capacity, and report accounting.
 
 Run the tests from the repository root:
 

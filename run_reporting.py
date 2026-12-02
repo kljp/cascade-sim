@@ -55,6 +55,7 @@ def format_report(summary):
     lines.extend((
         "",
         "Precision",
+        f"  preset: {precision.get('preset', 'custom')}",
         f"  stored_precision: {precision['stored_precision']}",
         f"  compute_precision: {precision['compute_precision']}",
         f"  activation_precision: {precision['activation_precision']}",
@@ -73,6 +74,16 @@ def format_report(summary):
         for key, value in summary[section].items():
             lines.append(f"  {key}: {value}")
 
+    if "parallelism_candidates" in summary:
+        selected = summary["parallelism"] or "none"
+        lines.extend(("", f"Selected CASCADE parallelism: {selected.upper()}"))
+        for candidate in summary["parallelism_candidates"]:
+            o = candidate
+            lines.append(f"  {o['parallelism'].upper():<6} {o['status'].upper():<8} "
+                         f"{display_number(o['decode_tps'])} tokens/s, "
+                         f"peak {display_number(o['peak_chiplet_gb'])} GB/chiplet")
+        if summary["kv_handoff"]:
+            lines.append(f"  PCIe KV handoff (ms): {display_number(summary['kv_handoff']['latency_ms'])}")
     lines.extend((
         "",
         f"{'Phase':<12}{'Tokens':>12}{'Latency (ms)':>16}{'Tokens/s':>16}"
@@ -95,7 +106,8 @@ def format_report(summary):
         "",
         f"TTFT (ms): {display_number(summary['prefill']['ttft_ms'])}",
         f"Mean TPOT (ms): {display_number(summary['decode']['mean_tpot_ms'])}",
-        f"Peak HBM (GB): {display_number(summary['memory']['peak_estimate_gb'])}"
+        f"Peak HBM ({'GB/chiplet' if 'parallelism' in summary else 'GB'}): "
+        f"{display_number(summary['memory']['peak_estimate_gb'])}"
         f" / {summary['memory']['capacity_gb']:g}",
     ))
     if summary["status"] == "oom":
