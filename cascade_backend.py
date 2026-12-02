@@ -8,7 +8,7 @@ from cascade_topology import (
     BRIDGES, CHIPLETS, CLUSTERS, DEFAULT_HOSTS, PACKAGE_RING, communication_round,
     coordinates, ring_round, route,
 )
-from model_profiles import BF16, INT32, Work
+from model_profiles import BF16, INT32, PRECISION_BITS, Work
 
 MODES = ("tp", "pp", "tp+cp", "tp+pp")
 GB = 10**9
@@ -176,7 +176,9 @@ class Shard:
 
     def project(self, name, rows, inputs, outputs, component, bias=False, matrices=1):
         work = self.model.projection(name, rows, inputs, outputs, component, bias, matrices)
-        dq = matrices * inputs * outputs * (self.model.storage_for(component) != "bf16")
+        storage = self.model.storage_for(component)
+        compute = self.model.compute_precision
+        dq = matrices * inputs * outputs * (PRECISION_BITS[storage] < PRECISION_BITS[compute])
         return kernel(self.chip, work, dq)
 
     def ffn(self, prefix, rows, width, component, matrices=1, bias=False):
@@ -205,11 +207,12 @@ class Shard:
     def attention(self):
         m, s, chip = self.batch, self.model.spec, self.chip
         q, heads = self.q * self.cp, s.q_heads * self.cp // self.tp
-        # Q and AV use BF16. Cached quantized data is converted on the local SIMD engine.
-        conversion = self.kv if self.model.kv_cache_stored_precision != "bf16" else 0
-        delta = Work("gqa_attention", 4 * m * q, m * (5 * heads + conversion),
+        compute = self.model.kv_cache_compute_precision
+        kv_conversion = self.kv * (self.model.kv_cache_stored_precision != compute)
+        query_conversion = q * (compute != "bf16")
+        delta = Work("gqa_attention", 4 * m * q, m * (5 * heads + kv_conversion),
                      kv_read_bytes=m * self.kv_bytes)
-        one = replace(delta, vector_ops=delta.vector_ops + m * (q + 5 * heads * s.attention_sinks),
+        one = replace(delta, vector_ops=delta.vector_ops + m * (q + query_conversion + 5 * heads * s.attention_sinks),
                       weight_bytes=heads * BF16 * s.attention_sinks, activation_bytes=2 * m * q * BF16)
         a, d = chip.cost(one), chip.cost(delta)
         tile_ops = 3 * m * q

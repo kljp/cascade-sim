@@ -14,16 +14,15 @@ python3 -m pip install -r requirements.txt
 
 ## Quick start
 
-Run CASCADE with GPT-OSS-120B, batch 32, 1,024 prompt tokens, and a final length of 25,000 tokens. The run uses BF16 and the expected number of active experts.
+Run the default accelerator, CASCADE, with GPT-OSS-120B, batch 32, 1,024 prompt tokens, and a final length of 25,000 tokens. The example uses BF16 and maximum-distinct expert routing.
 
 ```bash
 python3 cascade_sim.py \
   --model gpt-oss-120b \
-  --accelerator cascade \
   --input-seq-len 1024 \
   --final-seq-len 25000 \
   --batch-size 32 \
-  --expert-routing expected \
+  --expert-routing max-distinct \
   --run-name cascade-b32 \
   --plots \
   --output-format text
@@ -49,19 +48,19 @@ Original profiles use BF16 for KV cache storage and compute. Qwen3 supports the 
 
 | `--accelerator` | Accelerator | BF16 / FP8 / FP4 dense TFLOPS | HBM bandwidth / capacity | Power |
 | --- | --- | ---: | --- | ---: |
-| `rubin` (default) | Rubin | 4,000 / 17,500 / 35,000 | 22 TB/s / 288 GB | 2,300 W |
+| `cascade` (default) | CASCADE (16 cHBM chiplets) | 352 / 704 / 1,408 | 44 TB/s / 384 GB | 1,052 W |
+| `rubin` | Rubin | 4,000 / 17,500 / 35,000 | 22 TB/s / 288 GB | 2,300 W |
 | `blackwell` | Blackwell B200 SXM | 2,250 / 4,500 / 9,000 | 8 TB/s / 180 GB | 1,000 W |
 | `h100` | H100 SXM | 989.5 / 1,979 / unavailable | 3.35 TB/s / 80 GB | 700 W |
-| `cascade` | CASCADE (16 cHBM chiplets) | 352 / unavailable / unavailable | 44 TB/s / 384 GB | 1,052 W |
 
 Sources: [CASCADE paper, Table 2](https://arxiv.org/html/2611.40808v1) · [NVIDIA HGX](https://www.nvidia.com/en-us/data-center/hgx/) · [HGX B200](https://docs.nvidia.com/reference-architectures/hgx-ai-factory-h100-h200-b200/components) · [Dense B200 rates](https://docs.cloud.google.com/compute/docs/gpus) · [NVIDIA H100](https://www.nvidia.com/en-us/data-center/h100/)
 
 - `--stored-precision bf16|fp16|fp8|mxfp4` overrides storage for all weight matrices, including embeddings and the LM head. Biases and normalization parameters retain their native formats. FP8 includes a scale per output channel, and MXFP4 includes a scale per 32 weights.
-- `--compute-precision bf16|fp16|fp8|fp4` sets the default tensor compute precision. FP16 uses the BF16 rate. FP4 uses the GPU's NVFP4 rate where available.
+- `--compute-precision bf16|fp16|fp8|fp4` sets the tensor compute precision for projections and FFNs. FP16 uses the BF16 rate. FP4 uses the selected accelerator's FP4 rate where available.
 - `--kv-cache-stored-precision bf16|fp16|fp8|mxfp4` controls persistent K/V capacity and HBM traffic independently of weight storage. It defaults to BF16. FP8 includes one FP32 scale per head vector, and MXFP4 includes one byte per 32 values.
 - `--kv-cache-compute-precision bf16|fp16|fp8|fp4` controls the QK and AV matmuls and defaults to the resolved `--compute-precision`. Precision conversions are estimated as vector work. Staged K/V and other activation buffers remain in BF16. In prefill and sliding-window decode, attention can read newly projected K/V from staging while reading older entries in the cache format.
 
-CASCADE supports BF16 tensor compute. Its other weight and KV storage formats incur SIMD conversion costs.
+The CASCADE profile uses 22, 44, and 88 TFLOPS per chiplet for BF16, FP8, and FP4, respectively. The FP8 and FP4 rates are simulator assumptions scaled from the paper's BF16 rate. Projection and KV attention rates are selected independently on both Rubin prefill and CASCADE decode. Precision conversions use the SIMD engine when required. Activation buffers and D2D payloads use BF16.
 
 The simulator defaults to `--expert-routing expected`. It assumes each token independently chooses `K` distinct experts uniformly from `E` routed experts. For `N` tokens processed together, the expected number of distinct experts is `E * (1 - (1 - K/E)^N)`. In pipeline modes, the simulator uses the token count of each micro-batch. The expected count determines expert weight reads and dequantization work. The number of expert assignments remains `K * N`. Use `--expert-routing max-distinct` to assume the maximum possible number of distinct experts, `min(E, K * N)`.
 
@@ -76,7 +75,7 @@ Use `--help` to list hardware overrides and model options. Useful options includ
 
 The terminal summary includes the workload, hardware parameters, model options, and phase results. JSON is the default terminal format. Use `--output-format text` for a table.
 
-Each run saves its own results under `results/<UTC-timestamp>_<run-name>/`. Omit `--run-name` for a timestamp-only directory. Use `--runs-dir` to change the parent directory or `--out-dir` to choose an exact new directory. Existing runs are kept when a name is reused.
+Each run saves its own results under `results/<UTC-timestamp>_<run-name>/`. Omitting `--run-name` automatically creates `results/<UTC-timestamp>/` and leaves the run name unset in the summary. The directory name serves as the run ID. A numeric suffix keeps directory names unique on collisions. Use `--runs-dir` to change the parent directory or `--out-dir` to choose an exact new directory.
 
 | File | Contents |
 | --- | --- |
@@ -101,19 +100,19 @@ Use `--plots` to save the following charts for an individual run.
 | `layer_breakdown.svg` | Per-layer service time with separate colors for full and sliding-window attention |
 | `parallelism_dse.svg` | CASCADE's four mode results for this workload |
 
-## CASCADE execution and Figure 12 sweep
+## CASCADE execution and parallelism DSE
 
 A CASCADE run evaluates TP16, PP16, TP+CP, and TP4+PP4. It selects the feasible mode with the shortest full decode duration, with TP+PP preferred on an exact tie. It schedules every decode step and measures through completion of the last micro-batch. TP+CP uses TP8/CP2 for GPT-OSS and GLM, and TP4/CP4 for Qwen3 attention. Results include peak capacity per chiplet and both full-run and last-step decode throughput.
 
 CASCADE uses the 20 physical links in the four local 2x2 rings and their four group bridges. Each direction has 128 GB/s. Rubin performs prefill, and the PCIe KV handoff is reported separately and included end to end. The default ingress chiplets are assumed to be `(2,1)` and `(3,1)` and can be changed with `--host-chiplets ROW,COL ROW,COL`. In CASCADE runs, throughput and capacity overrides apply per chiplet, except the phase power values. Link bandwidth and latency are configurable.
 
-To sweep Figure 12's three models, six batch sizes (1, 2, 4, 8, 16, 32), and four **final sequence lengths** (12,500, 25,000, 50,000, 100,000):
+Run a design space exploration across three models, six batch sizes (1, 2, 4, 8, 16, 32), and four final sequence lengths (12,500, 25,000, 50,000, 100,000). Final length includes the prompt and all generated tokens.
 
 ```bash
 python3 cascade_dse.py
 ```
 
-The sweep defaults to BF16, maximum-distinct expert routing, and 1,024 prompt tokens. It prints all 72 selections and saves `dse_summary.json`, `dse_results.csv` (288 candidate rows), and `parallelism_dse.svg`. The chart plots average decode TPS over the full generation interval and leaves OOM candidates as gaps. The data also includes last-step TPS. Pass `--expert-routing expected` to run the same sweep with the probabilistic model. Use `--precision original` for the model's original storage formats. [CASCADE paper, Figure 12 and Section 6](https://arxiv.org/html/2611.40808v1)
+The sweep defaults to BF16, maximum-distinct expert routing, and 1,024 prompt tokens. It evaluates four parallelism modes per workload and reports the fastest feasible mode. It prints all 72 results and saves `dse_summary.json`, `dse_results.csv` (288 candidate rows), and `parallelism_dse.svg`. The chart uses average TPS over the full decode interval and shows OOM candidates as gaps. The raw data also includes last-step TPS. Pass `--expert-routing expected` to use probabilistic routing or `--precision original` to use the models' original storage formats.
 
 ## Estimation method
 

@@ -1,4 +1,4 @@
-"""Run the Figure 12 CASCADE sweep using final sequence lengths."""
+"""Sweep CASCADE parallelism across models, batch sizes, and final sequence lengths."""
 
 import argparse
 import json
@@ -70,7 +70,7 @@ def main():
     parser.add_argument("--model", choices=MODEL_PROFILES, help="Run one model (default: all three)")
     parser.add_argument("--precision", choices=PRECISION_PRESETS, default="bf16")
     parser.add_argument("--expert-routing", choices=("max-distinct", "expected"), default="max-distinct",
-                        help="Distinct experts per token group (default: Figure 12 maximum-distinct routing)")
+                        help="Distinct experts per token group (default: max-distinct)")
     location = parser.add_mutually_exclusive_group()
     location.add_argument("--runs-dir", type=Path, default=Path("results"))
     location.add_argument("--out-dir", type=Path)

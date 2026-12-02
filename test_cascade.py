@@ -88,13 +88,36 @@ class CascadeTests(unittest.TestCase):
                      key=lambda c: c["decode_latency_ms"])
         self.assertEqual(packed["parallelism"], winner["parallelism"])
 
+    def test_tensor_rates_follow_projection_and_kv_compute_precision(self):
+        workload = Workload(128, 134, 8)
+        for compute, kv, decode_rate, decode_kv_rate, prefill_rate, prefill_kv_rate in (
+            ("fp8", "fp4", 44, 88, 17_500, 35_000),
+            ("fp4", "fp8", 88, 44, 35_000, 17_500),
+        ):
+            with self.subTest(compute=compute, kv=kv):
+                result, rows = simulate(workload, stored_precision="fp8", compute_precision=compute,
+                                        kv_cache_stored_precision="fp8", kv_cache_compute_precision=kv)
+                self.assertEqual(result["accelerator"], "cascade")
+                self.assertEqual(result["gpu_parameters"]["tensor_tflops"], decode_rate)
+                self.assertEqual(result["gpu_parameters"]["kv_cache_tensor_tflops"], decode_kv_rate)
+                for phase, projection_rate, attention_rate in (
+                    ("prefill", prefill_rate, prefill_kv_rate), ("decode", decode_rate, decode_kv_rate),
+                ):
+                    for operation, rate in (("qkv_projection", projection_rate), ("gqa_attention", attention_rate)):
+                        row = next(r for r in rows if r["phase"] == phase and r["operation"] == operation)
+                        self.assertAlmostEqual(row["tensor_ms"], row["tensor_flops"] / (rate * 1e9))
+                self.assertTrue(all(r["weight_dequantization_simd_ms"] == 0 for r in rows))
+
     def test_cascade_cli_writes_candidate_and_stage_csv(self):
         with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "report"
-            command = [sys.executable, "-S", "cascade_sim.py", "--accelerator", "cascade",
+            command = [sys.executable, "-S", "cascade_sim.py",
                        "--input-seq-len", "128", "--final-seq-len", "133", "--batch-size", "8",
-                       "--out-dir", str(output)]
+                       "--runs-dir", directory]
             result = json.loads(subprocess.check_output(command, text=True))
+            self.assertEqual(result["accelerator"], "cascade")
+            self.assertIsNone(result["run"]["name"])
+            output = Path(result["run"]["output_directory"])
+            self.assertRegex(output.name, r"^\d{8}T\d{6}\.\d{6}Z$")
             with (output / "parallelism_candidates.csv").open(newline="") as stream:
                 rows = list(csv.DictReader(stream))
             self.assertEqual(len(rows), 4)

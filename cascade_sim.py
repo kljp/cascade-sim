@@ -107,6 +107,8 @@ GPU_PROFILES = {
     "blackwell": GPUProfile("Blackwell B200 SXM", 2250, 4500, 9000, 75, 8, 180, 1000),
     "h100": GPUProfile("H100 SXM 80 GB", 989.5, 1979, None, 67, 3.35, 80, 700),
 }
+DEFAULT_ACCELERATOR = "cascade"
+CASCADE_PROFILE = GPUProfile("CASCADE", 22, 44, 88, .256, 2.75, 24, 1052)
 
 
 @dataclass(frozen=True)
@@ -364,8 +366,8 @@ def phase_metrics(tokens, latency_ms, watts):
 
 
 PRECISION_PRESETS = ("bf16", "original")
-CASCADE_CHIPLET = GPU(tensor_tflops=22, vector_tops=.256, hbm_tbps=2.75, hbm_gb=24,
-                      prefill_power_w=2300, decode_power_w=1052, reserve_gb=.125)
+CASCADE_CHIPLET = replace(CASCADE_PROFILE.configure("bf16"),
+                          prefill_power_w=GPU_PROFILES["rubin"].power_w, reserve_gb=.125)
 
 
 def resolve_model(model_name, precision=None, stored_precision=None, compute_precision=None,
@@ -401,7 +403,7 @@ def cascade_memory(prefill_memory, chip, best):
 
 
 def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b",
-             accelerator="rubin", stored_precision=None, compute_precision=None,
+             accelerator=DEFAULT_ACCELERATOR, stored_precision=None, compute_precision=None,
              kv_cache_stored_precision=None, kv_cache_compute_precision=None, gpu_overrides=None,
              precision=None, expert_routing="expected", cascade_network=Network()):
     model = resolve_model(model_name, precision, stored_precision, compute_precision,
@@ -409,10 +411,9 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
     if workload.final_seq_len > model.spec.max_context:
         raise ValueError(f"{model.spec.name} supports up to {model.spec.max_context:,} context tokens")
     cascade = accelerator == "cascade"
-    profile = GPU_PROFILES["rubin" if cascade else accelerator]
-    if cascade and (model.compute_precision != "bf16" or model.kv_cache_compute_precision != "bf16"):
-        raise ValueError("CASCADE tensor compute and KV cache compute both require BF16")
-    preset = CASCADE_CHIPLET if cascade else profile.configure(model.compute_precision)
+    profile = CASCADE_PROFILE if cascade else GPU_PROFILES[accelerator]
+    preset = (replace(CASCADE_CHIPLET, tensor_tflops=profile.tensor_rate(model.compute_precision))
+              if cascade else profile.configure(model.compute_precision))
     gpu = preset if gpu is None else gpu
     if gpu_overrides:
         gpu = replace(gpu, **gpu_overrides)
@@ -421,8 +422,11 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
         kv_rate = gpu.tensor_tflops
     if gpu.kv_cache_tensor_tflops is None:
         gpu = replace(gpu, kv_cache_tensor_tflops=kv_rate)
-    prefill_gpu = (replace(profile.configure(model.compute_precision), prefill_power_w=gpu.prefill_power_w)
-                   if cascade else gpu)
+    prefill_gpu = gpu
+    if cascade:
+        rubin = GPU_PROFILES["rubin"]
+        prefill_gpu = replace(rubin.configure(model.compute_precision), prefill_power_w=gpu.prefill_power_w,
+                              kv_cache_tensor_tflops=rubin.tensor_rate(model.kv_cache_compute_precision))
     memory = capacity(workload, prefill_gpu, options, model)
     prefill = breakdown("prefill", simulate_prefill(workload, prefill_gpu, options, model), model)
     prefill_ms = math.fsum(row["latency_ms"] for row in prefill)
@@ -574,7 +578,8 @@ def chiplet_coordinate(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=str.lower, choices=MODEL_PROFILES, default="gpt-oss-120b")
-    parser.add_argument("--accelerator", "--gpu", type=str.lower, choices=(*GPU_PROFILES, "cascade"), default="rubin")
+    parser.add_argument("--accelerator", "--gpu", type=str.lower, choices=("cascade", *GPU_PROFILES),
+                        default=DEFAULT_ACCELERATOR, help="Accelerator profile (default: cascade with Rubin prefill)")
     parser.add_argument("--precision", choices=PRECISION_PRESETS,
                         help="Explicit preset takes priority over all individual precision flags (default: BF16)")
     parser.add_argument("--expert-routing", choices=("expected", "max-distinct"), default="expected",

@@ -71,8 +71,8 @@ class ModelTests(unittest.TestCase):
 
     def test_overlap_savings_and_phase_totals(self):
         workload = sim.Workload(8192, 9000, 8)
-        baseline, serial = sim.simulate(workload)
-        overlap, rows = sim.simulate(workload, options=sim.Options(overlap_prefill_kv_write=True))
+        baseline, serial = sim.simulate(workload, accelerator="rubin")
+        overlap, rows = sim.simulate(workload, accelerator="rubin", options=sim.Options(overlap_prefill_kv_write=True))
         savings = overlap["prefill"]["overlap_saved_ms"]
         self.assertGreater(savings, 0)
         self.assertAlmostEqual(baseline["prefill"]["latency_ms"] - overlap["prefill"]["latency_ms"], savings)
@@ -93,9 +93,9 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(len((Path(output) / "layer_breakdown.csv").read_text().splitlines()), 77)
 
     def test_capacity_counts_written_tokens_and_reports_oom(self):
-        summary, _ = sim.simulate(sim.Workload(8192, 100_000, 8))
+        summary, _ = sim.simulate(sim.Workload(8192, 100_000, 8), accelerator="rubin")
         self.assertEqual(summary["memory"]["final_kv_cache_gb"], model.cache_bytes(8, 99_999) / 1e9)
-        oom, rows = sim.simulate(sim.Workload(1024, 100_000, 32))
+        oom, rows = sim.simulate(sim.Workload(1024, 100_000, 32), accelerator="rubin")
         self.assertEqual(oom["status"], "oom")
         self.assertEqual(oom["memory"]["oom_phases"], ["decode"])
         self.assertGreater(oom["memory"]["shortfall_gb"], 0)
@@ -111,7 +111,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual({row["layer"] for row in qwen_rows if isinstance(row["layer"], int)},
                          set(range(1, 49)))
         self.assertTrue(any(row["operation"] == "qk_rms_norm" for row in qwen_rows))
-        glm, glm_rows = sim.simulate(workload, model_name="glm-4.5-air", precision="original")
+        glm, glm_rows = sim.simulate(workload, accelerator="rubin", model_name="glm-4.5-air", precision="original")
         self.assertEqual(glm["precision"]["stored_precision_by_component"]["attention"], "fp8")
         self.assertEqual(glm["precision"]["stored_precision_by_component"]["lm_head"], "bf16")
         ops = {(row["layer"], row["operation"]) for row in glm_rows}
@@ -208,7 +208,7 @@ class ReportingTests(unittest.TestCase):
             command = [
                 sys.executable, "-S", str(Path(sim.__file__).resolve()),
                 "--input-seq-len", "128", "--final-seq-len", "130", "--batch-size", "2",
-                "--runs-dir", str(root), "--run-name", "rubin",
+                "--accelerator", "rubin", "--runs-dir", str(root), "--run-name", "rubin",
             ]
             cli = json.loads(subprocess.check_output(command, text=True))
             output_dir = Path(cli["run"]["output_directory"])

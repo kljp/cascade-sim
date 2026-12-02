@@ -7,6 +7,7 @@ BF16 = 2
 INT32 = 4
 STORED_PRECISIONS = ("bf16", "fp16", "fp8", "mxfp4")
 COMPUTE_PRECISIONS = ("bf16", "fp16", "fp8", "fp4")
+PRECISION_BITS = {"bf16": 16, "fp16": 16, "fp8": 8, "fp4": 4, "mxfp4": 4}
 
 
 @dataclass(frozen=True)
