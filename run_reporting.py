@@ -38,6 +38,58 @@ def display_number(value):
     return "N/A" if value is None else f"{value:,.3f}"
 
 
+COMPARISON_PHASES = (("prefill", "Prefill", ""), ("decode", "Decode", ""),
+                     ("end_to_end", "End-to-end", "generated_"))
+COMPARISON_METRICS = ("latency_ms", "tokens_per_second", "tokens_per_joule", "energy_j")
+
+
+def comparison_rows(reports):
+    rows = []
+    for accelerator, report in reports.items():
+        row = {"accelerator": accelerator, "status": report["status"],
+               "parallelism": report.get("parallelism"), "chiplets": report.get("package_parameters", {}).get("chiplets"),
+               "reason": report.get("reason"), "output_directory": report["run"]["output_directory"]}
+        for phase, _, prefix in COMPARISON_PHASES:
+            values = report.get(phase, {})
+            for metric in COMPARISON_METRICS:
+                key = prefix + metric if metric.startswith("tokens_") else metric
+                row[f"{phase}_{metric}"] = values.get(key)
+        rows.append(row)
+    return rows
+
+
+def format_comparison(report):
+    rows = report["comparison"]
+    profiles = report["accelerators"].values()
+    first = next((profile for profile in profiles if "precision" in profile), next(iter(profiles)))
+    workload = first["workload"]
+    lines = [f"{first['model']} | Accelerator comparison",
+             f"Run: {report['run']['id']} | Results: {report['run']['output_directory']}",
+             f"Prompt: {workload['input_seq_len']:,} | Final length: {workload['final_seq_len']:,} | "
+             f"Batch: {workload['batch_size']:,}"]
+    if "precision" in first:
+        p = first["precision"]
+        lines.append(f"Stored / compute: {p['stored_precision']} / {p['compute_precision']} | "
+                     f"KV stored / compute: {p['kv_cache_stored_precision']} / {p['kv_cache_compute_precision']} | "
+                     f"Expert routing: {first['expert_routing']}")
+    for phase, label, _ in COMPARISON_PHASES:
+        lines.extend(("", label,
+                      f"{'Accelerator':<15}{'Status':<14}{'Latency (ms)':>16}{'Tokens/s':>16}{'Tokens/J':>14}"))
+        for row in rows:
+            values = [display_number(row[f"{phase}_{metric}"]) for metric in COMPARISON_METRICS[:3]]
+            lines.append(f"{row['accelerator']:<15}{row['status'].upper():<14}"
+                         f"{values[0]:>16}{values[1]:>16}{values[2]:>14}")
+    for row in rows:
+        if row["chiplets"]:
+            mode = (row["parallelism"] or "none").upper()
+            lines.append(f"CASCADE: {row['chiplets']} chiplets | Selected parallelism: {mode}")
+        if row["reason"]:
+            lines.append(f"{row['accelerator']}: {row['reason']}")
+    if any(row["status"] == "oom" for row in rows):
+        lines.append("OOM estimates assume sufficient HBM capacity.")
+    return "\n".join(lines)
+
+
 def format_report(summary):
     run = summary["run"]
     lines = [
@@ -78,10 +130,13 @@ def format_report(summary):
         selected = summary["parallelism"] or "none"
         lines.extend(("", f"Selected CASCADE parallelism: {selected.upper()}"))
         for candidate in summary["parallelism_candidates"]:
-            o = candidate
-            lines.append(f"  {o['parallelism'].upper():<6} {o['status'].upper():<8} "
-                         f"{display_number(o['decode_tps'])} tokens/s, "
-                         f"peak {display_number(o['peak_chiplet_gb'])} GB/chiplet")
+            mode = candidate["parallelism"].upper()
+            if candidate.get("reason"):
+                lines.append(f"  {mode:<6} UNSUPPORTED: {candidate['reason']}")
+            else:
+                lines.append(f"  {mode:<6} {candidate['status'].upper():<8} "
+                             f"{display_number(candidate['decode_tps'])} tokens/s, "
+                             f"peak {display_number(candidate['peak_chiplet_gb'])} GB/chiplet")
         if summary["kv_handoff"]:
             lines.append(f"  PCIe KV handoff (ms): {display_number(summary['kv_handoff']['latency_ms'])}")
     lines.extend((
@@ -89,11 +144,7 @@ def format_report(summary):
         f"{'Phase':<12}{'Tokens':>12}{'Latency (ms)':>16}{'Tokens/s':>16}"
         f"{'Energy (J)':>16}{'Tokens/J':>14}",
     ))
-    for key, label, prefix in (
-        ("prefill", "Prefill", ""),
-        ("decode", "Decode", ""),
-        ("end_to_end", "End-to-end", "generated_"),
-    ):
+    for key, label, prefix in COMPARISON_PHASES:
         phase = summary[key]
         lines.append(
             f"{label:<12}{phase[prefix + 'tokens']:>12,}"

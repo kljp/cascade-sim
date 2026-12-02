@@ -1,6 +1,6 @@
 # CASCADE Analytical Simulator
 
-Estimate prefill and decode latency, throughput, energy efficiency, and HBM capacity for three MoE models on one GPU or one 16-chiplet CASCADE package. The simulator runs on a CPU.
+Estimate prefill and decode latency, throughput, energy efficiency, and HBM capacity for three MoE models on a GPU or a configurable CASCADE package. The simulator runs on a CPU.
 
 ## Installation
 
@@ -102,14 +102,39 @@ Use `--plots` to save the following charts for an individual run.
 
 ## CASCADE execution and parallelism DSE
 
-A CASCADE run evaluates TP16, PP16, TP+CP, and TP4+PP4. It selects the feasible mode with the shortest full decode duration, with TP+PP preferred on an exact tie. It schedules every decode step and measures through completion of the last micro-batch. TP+CP uses TP8/CP2 for GPT-OSS and GLM, and TP4/CP4 for Qwen3 attention. Results include peak capacity per chiplet and both full-run and last-step decode throughput.
+A CASCADE run evaluates TP, PP, TP+CP, and TP+PP. It selects the feasible mode with the shortest full decode duration, with TP+PP preferred on an exact tie. It schedules every decode step and measures through completion of the last micro-batch. In the default 16-chiplet package, TP+CP attention uses TP8/CP2 for GPT-OSS and GLM and TP4/CP4 for Qwen3. Results include peak capacity per chiplet and both full-run and last-step decode throughput.
 
-CASCADE uses the 20 physical links in the four local 2x2 rings and their four group bridges. Each direction has 128 GB/s. Rubin performs prefill, and the PCIe KV handoff is reported separately and included end to end. The default ingress chiplets are assumed to be `(2,1)` and `(3,1)` and can be changed with `--host-chiplets ROW,COL ROW,COL`. In CASCADE runs, throughput and capacity overrides apply per chiplet, except the phase power values. Link bandwidth and latency are configurable.
+The default 16-chiplet package uses 20 physical links across four local 2x2 rings and their four group bridges. Each direction has 128 GB/s. Rubin performs prefill, and the PCIe KV handoff is reported separately and included end to end. The default ingress chiplets are `(2,1)` and `(3,1)`. In CASCADE runs, throughput and capacity overrides apply per chiplet, and phase power overrides apply to the phase's entire accelerator. Link bandwidth and latency are configurable.
+
+### Package size
+
+Use `--chiplets N` on `cascade_sim.py` or `cascade_dse.py` to size one CASCADE package. The default is 16, and `N` must be a positive multiple of four. The simulator arranges the `N/4` groups in a rectangular grid using the closest pair of factors. For example, 36 chiplets form a 6x6 chiplet grid with nine 2x2 groups.
+
+Each group keeps its four-chiplet ring. Adjacent groups share one physical link. Alternating group orientations assign each external link to a different corner chiplet, giving each chiplet at most three D2D links. Expanded TP+PP uses a serpentine stage order and routes token feedback over the physical links. Expanded package-wide TP uses a tree for All-Reduce. The scheduler accounts for shared directed links among pipeline transfers. Candidates with incompatible head, vocabulary, or layer partitions are reported as `unsupported` and are ineligible for selection.
+
+Package tensor and SIMD peak rates, HBM capacity and bandwidth, and default decode power scale with chiplet count. D2D bandwidth is specified per link direction and PCIe bandwidth is specified for the package handoff. For expanded layouts the default PCIe ingress is the pair of chiplets nearest the midpoint of the west edge. Use `--host-chiplets` to give two one-indexed coordinates. The summary records the chosen ingress, physical links, package totals, and pipeline hop counts. Use `--decode-power-w` to override the package's total decode power.
+
+### Accelerator comparison
+
+Pass multiple accelerator profiles to compare independent simulations of the same workload and precision settings.
+
+```bash
+python3 cascade_sim.py \
+  --accelerator cascade rubin blackwell \
+  --chiplets 36 \
+  --host-chiplets 1,1 6,6 \
+  --input-seq-len 1024 --final-seq-len 12500 --batch-size 32 \
+  --expert-routing max-distinct --plots --output-format text
+```
+
+The comparison saves `comparison.json` and `comparison.csv`, plus `comparison.svg` with `--plots`. Each accelerator has its own subdirectory for the summary and breakdowns. OOM estimates are marked in tables. A profile that cannot run the requested compute precision is marked `unsupported` and the other profiles still run. `--chiplets` and the D2D options apply to CASCADE in the comparison.
+
+### Parallelism sweep
 
 Run a design space exploration across three models, six batch sizes (1, 2, 4, 8, 16, 32), and four final sequence lengths (12,500, 25,000, 50,000, 100,000). Final length includes the prompt and all generated tokens.
 
 ```bash
-python3 cascade_dse.py
+python3 cascade_dse.py --chiplets 16
 ```
 
 The sweep defaults to BF16, maximum-distinct expert routing, and 1,024 prompt tokens. It evaluates four parallelism modes per workload and reports the fastest feasible mode. It prints all 72 results and saves `dse_summary.json`, `dse_results.csv` (288 candidate rows), and `parallelism_dse.svg`. The chart uses average TPS over the full decode interval and shows OOM candidates as gaps. The raw data also includes last-step TPS. Pass `--expert-routing expected` to use probabilistic routing or `--precision original` to use the models' original storage formats.

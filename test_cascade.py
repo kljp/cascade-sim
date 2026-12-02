@@ -6,10 +6,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cascade_backend import MODES, Network, mode_layout, pipeline_schedule, placement
+from cascade_backend import MODES, Network, mode_layout, pipeline_schedule, placement, schedule_transfer
 from cascade_dse import candidate_rows, sweep
 from cascade_sim import CASCADE_CHIPLET, Workload, resolve_model, simulate
-from cascade_topology import BRIDGES, CHIPLETS, EDGES, NEIGHBORS, PACKAGE_RING, ring_round, route
+from cascade_topology import BRIDGES, CHIPLETS, EDGES, NEIGHBORS, PACKAGE_RING, package_topology, ring_round, route
 
 
 class CascadeTests(unittest.TestCase):
@@ -29,10 +29,56 @@ class CascadeTests(unittest.TestCase):
 
         profile = ([1]*4, [0]*4, [0]*4, ZeroAttention())
         schedule = [profile]*4
-        edges = [((0, 0, 0), 0)]*4
-        total, first, last, busy = pipeline_schedule(schedule, edges, 2, 4, 1, None)
+        transfers = [(0, 0)]*4
+        paths = ((((0, 1),), ((1, 2),), ((2, 3),)), ((3, 0),))
+        total, first, last, busy = pipeline_schedule(schedule, transfers, 2, 4, 1, None, paths)
         self.assertEqual((total, first, last), (11, 7, 4))
         self.assertEqual(busy, [8]*4)
+
+    def test_expanded_package_scales_resources_and_routes_pipeline_feedback(self):
+        topology = package_topology(36)
+        network = Network(hosts=(topology.chiplet(1, 1), topology.chiplet(6, 6)), topology=topology)
+        summary, _ = simulate(Workload(128, 134, 32), cascade_network=network)
+        package = summary["package_parameters"]
+        self.assertEqual((package["chiplets"], package["tensor_tflops"], package["hbm_tbps"],
+                          package["hbm_gb"], package["decode_power_w"]), (36, 792, 99, 864, 2367))
+        self.assertEqual(summary["prefill"]["power_w"], 2300)
+        self.assertEqual(len(topology.edges), 48)
+        self.assertLessEqual(max(map(len, topology.neighbors.values())), 3)
+        self.assertEqual(summary["cascade_network"]["hosts"], [(1, 1), (6, 6)])
+        candidates = {c["parallelism"]: c for c in summary["parallelism_candidates"]}
+        pp = candidates["tp+pp"]
+        self.assertEqual(pp["pp_degree"], 9)
+        self.assertEqual(sum(pp["microbatch_sizes"]), 32)
+        self.assertEqual(pp["pipeline_hops"], [1] * 8)
+        self.assertGreaterEqual(pp["feedback_hops"], 4)
+        self.assertEqual(candidates["tp"]["status"], "unsupported")
+
+    def test_shared_link_allows_transfers_before_a_future_reservation(self):
+        link = (1, 2)
+        calendar = {link: []}
+        for ready, finished in ((10, 12), (3, 5), (9, 14)):
+            self.assertEqual(schedule_transfer(ready, (link,), 2, {}, calendar), finished)
+        self.assertEqual(calendar[link], [(3, 5), (10, 12), (12, 14)])
+
+    def test_comparison_retains_supported_devices_and_rejects_invalid_package_size(self):
+        command = [sys.executable, "-S", "cascade_sim.py", "--input-seq-len", "128",
+                   "--final-seq-len", "134", "--batch-size", "2"]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "comparison"
+            args = ["--accelerator", "cascade", "rubin", "h100", "--compute-precision", "fp4",
+                    "--out-dir", str(output)]
+            result = json.loads(subprocess.check_output(command + args + ["--chiplets", "8"], text=True))
+            self.assertEqual([r["status"] for r in result["comparison"]], ["oom", "ok", "unsupported"])
+            self.assertEqual(result["accelerators"]["cascade"]["package_parameters"]["chiplets"], 8)
+            self.assertTrue((output / "cascade" / "parallelism_candidates.csv").exists())
+            self.assertTrue((output / "rubin" / "operation_breakdown.csv").exists())
+            self.assertIsNone(result["comparison"][-1]["decode_latency_ms"])
+            self.assertEqual(json.loads((output / "comparison.json").read_text()), result)
+            invalid = subprocess.run(command + ["--chiplets", "10", "--runs-dir", directory],
+                                     capture_output=True, text=True)
+            self.assertEqual(invalid.returncode, 2)
+            self.assertIn("positive multiple of 4", invalid.stderr)
 
     def test_precision_presets_take_priority(self):
         args = dict(stored_precision="fp8", compute_precision="fp8", kv_cache_stored_precision="fp8",

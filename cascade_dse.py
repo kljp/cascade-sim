@@ -8,7 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from cascade_backend import MODES, Network, evaluate
-from cascade_sim import CASCADE_CHIPLET, PRECISION_PRESETS, Workload, resolve_model, write_csv
+from cascade_sim import (PRECISION_PRESETS, Workload, add_network_arguments, cascade_profile,
+                         network_from_arguments, resolve_model, write_csv)
 from model_profiles import MODEL_PROFILES
 from run_reporting import create_run_directory, display_number
 
@@ -20,18 +21,22 @@ INPUT_SEQUENCE_LENGTH = 1024
 def sweep(models, precision, expert_routing, *, batch_sizes=BATCH_SIZES,
           final_lengths=FINAL_SEQUENCE_LENGTHS, network=Network()):
     results = []
+    chiplet_count = len(network.topology.chiplets)
     for key in models:
         model = resolve_model(key, precision=precision, expert_routing=expert_routing)
+        chip = cascade_profile(model.compute_precision, chiplet_count)
         for final in final_lengths:
             for batch in batch_sizes:
                 workload = Workload(INPUT_SEQUENCE_LENGTH, final, batch)
-                candidates, best = evaluate(model, workload, CASCADE_CHIPLET, network)
+                candidates, best = evaluate(model, workload, chip, network)
                 selected = (best[0]["parallelism"] if best and best[0]["status"] == "ok" else None)
                 results.append({
                     "model": model.spec.name, "model_id": key,
-                    "precision_preset": precision, "expert_routing": expert_routing, **asdict(workload),
+                    "precision_preset": precision, "expert_routing": expert_routing,
+                    "chiplets": chiplet_count, **asdict(workload),
                     "precision": model.precision_report(),
-                    "status": "ok" if selected else "oom", "selected_parallelism": selected,
+                    "status": "ok" if selected else "oom" if best else "unsupported",
+                    "selected_parallelism": selected,
                     "decode_tps": best[0]["decode_tps"] if selected else None,
                     "decode_latency_ms": best[0]["decode_latency_ms"] if selected else None,
                     "candidates": [{k: v for k, v in row.items() if k not in ("stages", "handoff")}
@@ -44,23 +49,24 @@ def candidate_rows(results):
     for point in results:
         context = {k: v for k, v in point.items() if k in
                    ("model", "model_id", "precision_preset", "expert_routing", "input_seq_len",
-                    "final_seq_len", "batch_size")}
+                    "final_seq_len", "batch_size", "chiplets")}
         for candidate in point["candidates"]:
             yield {**context, **candidate,
                    "selected": candidate["parallelism"] == point["selected_parallelism"]}
 
 
 def format_sweep(results, directory, precision, routing):
-    headings = ("Model                  Final length Batch Selected    Decode TPS   Decode ms")
+    headings = ("Model                  Final length Batch Selected       Decode TPS   Decode ms")
     lines = [
         f"CASCADE parallelism DSE — {len(results)} workloads, {len(MODES)} candidates each",
-        f"Precision: {precision} | Expert routing: {routing} | Prompt: {INPUT_SEQUENCE_LENGTH:,}",
+        f"Chiplets: {results[0]['chiplets']} | Precision: {precision} | Expert routing: {routing} "
+        f"| Prompt: {INPUT_SEQUENCE_LENGTH:,}",
         f"Results: {directory}", "", headings,
     ]
     for r in results:
-        winner = r["selected_parallelism"] or "OOM"
+        winner = r["selected_parallelism"] or r["status"].upper()
         lines.append(f"{r['model']:<22} {r['final_seq_len']:>12,} {r['batch_size']:>5} "
-                     f"{winner:<9} {display_number(r['decode_tps']):>12} "
+                     f"{winner:<12} {display_number(r['decode_tps']):>12} "
                      f"{display_number(r['decode_latency_ms']):>11}")
     return "\n".join(lines)
 
@@ -75,6 +81,7 @@ def main():
     location.add_argument("--runs-dir", type=Path, default=Path("results"))
     location.add_argument("--out-dir", type=Path)
     parser.add_argument("--output-format", choices=("text", "json"), default="text")
+    add_network_arguments(parser)
     args = parser.parse_args()
     started = datetime.now(timezone.utc)
     try:
@@ -85,7 +92,8 @@ def main():
         parser.exit(2, "Install dependencies with python3 -m pip install -r requirements.txt.\n")
     try:
         models = (args.model,) if args.model else tuple(MODEL_PROFILES)
-        points = sweep(models, args.precision, args.expert_routing)
+        network = network_from_arguments(args)
+        points = sweep(models, args.precision, args.expert_routing, network=network)
         directory = create_run_directory(started, "cascade-dse", args.runs_dir, args.out_dir)
         try:
             report = {
@@ -96,7 +104,8 @@ def main():
                 "input_seq_len": INPUT_SEQUENCE_LENGTH,
                 "final_sequence_lengths": FINAL_SEQUENCE_LENGTHS,
                 "batch_sizes": BATCH_SIZES, "modes": MODES,
-                "chiplet": asdict(CASCADE_CHIPLET), "network": asdict(Network()),
+                "chiplets": args.chiplets, "network": network.report(),
+                "chiplet": asdict(cascade_profile("bf16", args.chiplets)),
                 "selection_metric": "minimum full decode latency among feasible candidates",
                 "results": points,
             }

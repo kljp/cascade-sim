@@ -1,13 +1,12 @@
 """Analytical decode and pipeline scheduling on the CASCADE chiplet array."""
 
 import math
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
+from functools import lru_cache
 
-from cascade_topology import (
-    BRIDGES, CHIPLETS, CLUSTERS, DEFAULT_HOSTS, PACKAGE_RING, communication_round,
-    coordinates, ring_round, route,
-)
+from cascade_topology import DEFAULT_TOPOLOGY, Topology, ring_edges
 from model_profiles import BF16, INT32, PRECISION_BITS, Work
 
 MODES = ("tp", "pp", "tp+cp", "tp+pp")
@@ -21,14 +20,17 @@ class Network:
     d2d_gbps: float = 128
     pcie_gbps: float = 128
     hop_ns: float = 0
-    hosts: tuple[int, ...] = DEFAULT_HOSTS
+    hosts: tuple[int, ...] | None = None
+    topology: Topology = DEFAULT_TOPOLOGY
 
     def __post_init__(self):
         if any(not math.isfinite(v) or v <= 0 for v in (self.d2d_gbps, self.pcie_gbps)):
             raise ValueError("D2D and PCIe bandwidth must be finite and positive")
         if not math.isfinite(self.hop_ns) or self.hop_ns < 0:
             raise ValueError("D2D hop latency must be finite and nonnegative")
-        if len(self.hosts) != 2 or len(set(self.hosts)) != 2 or any(h not in CHIPLETS for h in self.hosts):
+        object.__setattr__(self, "hosts", self.topology.default_hosts if self.hosts is None else tuple(self.hosts))
+        if (len(self.hosts) != 2 or len(set(self.hosts)) != 2
+                or any(h not in self.topology.chiplets for h in self.hosts)):
             raise ValueError("Provide two distinct CASCADE host chiplets")
 
     @property
@@ -39,38 +41,74 @@ class Network:
     def startup(self):
         return self.hop_ns * 1e-9
 
-    def point_to_point(self, source, target, size):
-        # Store-and-forward across the physical links on the selected route.
-        return len(route(source, target)) * (size / self.d2d_bw + self.startup)
+    def report(self):
+        return {"d2d_gbps": self.d2d_gbps, "pcie_gbps": self.pcie_gbps, "hop_ns": self.hop_ns,
+                "hosts": [self.topology.coordinates(node) for node in self.hosts], **self.topology.report()}
 
     def ring(self, group, size, rounds):
-        latency = communication_round(((edge, size) for edge in ring_round(group)),
-                                      self.d2d_bw, self.startup)
+        latency = self.topology.communication_round(((edge, size) for edge in self.topology.ring_round(group)),
+                                                    self.d2d_bw, self.startup)
         return rounds * latency
+
+    @lru_cache(maxsize=64)
+    def cp_exchange(self, group, cp, size):
+        paths = [self.topology.route(a, b) for start in range(0, len(group), cp)
+                 for a, b in ring_edges(group[start:start + cp])]
+        load = Counter(edge for path in paths for edge in path)
+        # One logical ring round, including shared traffic from every CP group.
+        return (cp - 1) * (max(load.values()) * size / self.d2d_bw
+                           + max(map(len, paths)) * self.startup)
+
+    @lru_cache(maxsize=64)
+    def tree_levels(self, root):
+        levels = defaultdict(list)
+        for path in self.topology.paths_from(root).values():
+            if path:
+                levels[len(path)].append(path[-1])
+        return tuple(levels[depth] for depth in sorted(levels))
 
     def reduce(self, group, size):
         if len(group) == 4:
-            # Figure 10's two exchanges along the two axes of the 2x2 stage.
-            edges = ring_round(group)
-            return sum(communication_round(
+            edges = self.topology.ring_round(group)
+            duration = sum(self.topology.communication_round(
                 ((edge, size) for a, b in edges[offset::2] for edge in ((a, b), (b, a))),
                 self.d2d_bw, self.startup) for offset in (0, 1))
-        return self.ring(group, size / len(group), 2 * (len(group) - 1))
+            return duration, 2
+        if self.topology.package_ring:
+            ranks = len(group)
+            return self.ring(self.topology.package_ring, size / ranks, 2 * (ranks - 1)), (ranks - 1) / ranks
+        levels = self.tree_levels(group[0])
+        adds = sum(max(Counter(a for a, _ in children).values()) for children in levels)
+        return 2 * len(levels) * (size / self.d2d_bw + self.startup), adds
 
 
-def mode_layout(mode, model, batch):
+def mode_layout(mode, model, batch, topology=DEFAULT_TOPOLOGY):
+    clusters = topology.clusters
+    clustered_ranks = tuple(node for group in clusters for node in group)
+    package_ranks = topology.package_ring or clustered_ranks
     stages = {
-        "tp": (PACKAGE_RING,),
-        "pp": tuple((node,) for node in PACKAGE_RING),
-        "tp+cp": (tuple(node for group in CLUSTERS for node in group),),
-        "tp+pp": CLUSTERS,
+        "tp": (package_ranks,),
+        "pp": tuple((node,) for node in package_ranks),
+        "tp+cp": (clustered_ranks,),
+        "tp+pp": clusters,
     }[mode]
+    tp, kv_heads = len(stages[0]), model.spec.kv_heads
     if mode == "tp+cp":
-        cp = len(CHIPLETS) // model.spec.kv_heads
+        cp = tp // kv_heads
+        if cp < 2 or tp % kv_heads:
+            raise ValueError(f"TP+CP needs at least two ranks per KV head and an exact partition of {kv_heads} KV heads")
     else:
         cp = 1
+    if model.spec.q_heads % tp or model.spec.vocab % tp:
+        raise ValueError(f"TP{tp} cannot evenly partition the query heads and vocabulary")
+    if kv_heads % tp and tp % kv_heads:
+        raise ValueError(f"TP{tp} cannot evenly shard or replicate {kv_heads} KV heads")
+    if len(stages) > len(model.spec.layers):
+        raise ValueError("The pipeline has more stages than Transformer layers")
+    if mode == "tp+pp" and len(stages) == 1:
+        raise ValueError("TP+PP needs at least two 2x2 groups")
     if mode == "tp+pp":
-        count = 4 if batch >= 4 else 1
+        count = len(stages) if batch >= len(stages) else 1
     else:
         count = min(batch, len(stages))
     width, extra = divmod(batch, count)
@@ -172,7 +210,6 @@ class Shard:
         self.kv_heads = model.spec.kv_heads // min(self.tp // cp, model.spec.kv_heads)
         self.kv = 2 * self.kv_heads * model.spec.head_dim
         self.kv_bytes = self.kv_heads * model.kv_cache_bytes_per_token // model.spec.kv_heads
-        self.cp_group = group[:cp]
 
     def project(self, name, rows, inputs, outputs, component, bias=False, matrices=1):
         work = self.model.projection(name, rows, inputs, outputs, component, bias, matrices)
@@ -200,9 +237,8 @@ class Shard:
 
     def all_reduce(self, name):
         n = self.batch * self.model.spec.hidden
-        rounds = 2 if self.tp == 4 else (self.tp - 1) / self.tp
-        group = self.group if self.tp != 16 else PACKAGE_RING
-        return transfer(name, self.net.reduce(group, n * BF16), self.chip, n * rounds)
+        seconds, adds = self.net.reduce(self.group, n * BF16)
+        return transfer(name, seconds, self.chip, n * adds)
 
     def attention(self):
         m, s, chip = self.batch, self.model.spec, self.chip
@@ -242,9 +278,9 @@ class Shard:
             payload = m * self.q * BF16
             states = m * (self.q * BF16 + 2 * (self.q // s.head_dim) * INT32)
             result.append(transfer("cp_query_all_gather",
-                                   self.net.ring(self.cp_group, payload, self.cp-1), chip))
+                                   self.net.cp_exchange(self.group, self.cp, payload), chip))
             result.append(transfer("cp_attention_reduce_scatter",
-                                   self.net.ring(self.cp_group, states, self.cp-1), chip,
+                                   self.net.cp_exchange(self.group, self.cp, states), chip,
                                    4 * m * self.q * (self.cp-1)))
         result.append(self.project("o_projection", m, self.q, s.hidden, "attention", s.output_bias and self.tp == 1))
         if self.tp > 1:
@@ -298,10 +334,12 @@ class Shard:
         if ingress and self.tp > 1:
             size = m*s.hidden*BF16
             if self.tp == 4:
-                latency = 2*(size/net.d2d_bw + net.startup)
+                depth = 2
+            elif net.topology.package_ring:
+                depth = len(net.topology.package_ring) // 2
             else:
-                # Bidirectional dissemination on the package ring.
-                latency = net.ring(PACKAGE_RING, size, len(PACKAGE_RING)//2)
+                depth = len(net.tree_levels(self.group[0]))
+            latency = depth * (size / net.d2d_bw + net.startup)
             prefix.append(transfer("stage_input_broadcast", latency, chip))
         if last:
             suffix = [kernel(chip, self.model.norm("final_rms_norm", m)),
@@ -311,8 +349,9 @@ class Shard:
                 local_logits = m*(s.vocab//self.tp)*BF16
                 # Use physical shortest paths to the sampling rank; serialize converging traffic.
                 sampler = self.group[0]
-                loads = Counter(edge for src in self.group[1:] for edge in route(src, sampler))
-                hops = max((len(route(src, sampler)) for src in self.group), default=0)
+                paths = [net.topology.route(src, sampler) for src in self.group[1:]]
+                loads = Counter(edge for path in paths for edge in path)
+                hops = max(map(len, paths))
                 seconds = max(loads.values(), default=0)*local_logits/net.d2d_bw + max(tree_depth,hops)*net.startup
                 suffix.append(transfer("lm_head_gather", seconds, chip))
             suffix.append(kernel(chip, self.model.output_head(m)[-1]))
@@ -352,7 +391,7 @@ def handoff(model, chip, net, prompt_targets, batch, prompt):
     loads = defaultdict(int)
     hops = 0
     for target, size in prompt_targets.items():
-        path = min((route(host, target) for host in net.hosts), key=len)
+        path = min((net.topology.route(host, target) for host in net.hosts), key=len)
         hops = max(hops, len(path))
         for edge in path:
             loads[edge] += size
@@ -363,30 +402,59 @@ def handoff(model, chip, net, prompt_targets, batch, prompt):
             "pcie_ms": pcie_s*MS, "d2d_ms": d2d_s*MS, "hbm_write_ms": write_s*MS}
 
 
-def boundaries(stages):
-    if stages == CLUSTERS:
-        return BRIDGES
+def pipeline_paths(stages, topology):
     if len(stages) == 1:
-        return ()
-    return ring_round(PACKAGE_RING)
+        return (), ()
+    pairs = zip(stages, stages[1:] + stages[:1])
+    paths = [min((topology.route(a, b) for a in source for b in target), key=len)
+             for source, target in pairs]
+    return tuple(paths[:-1]), paths[-1]
 
 
-def pipeline_schedule(profiles, edges, first, end, cp, window):
+def schedule_transfer(start, path, hop_s, link_free, shared):
+    for link in path:
+        if link not in shared:
+            start = max(start, link_free.get(link, 0.0)) + hop_s
+            link_free[link] = start
+            continue
+        # A later stage can already have reserved a future slot. An earlier transfer
+        # can use the idle time before that slot on the same directed link.
+        slots = shared[link]
+        index = bisect_right(slots, (start, math.inf))
+        if index:
+            start = max(start, slots[index - 1][1])
+        while index < len(slots) and start + hop_s > slots[index][0]:
+            start = slots[index][1]
+            index += 1
+        slots.insert(index, (start, start + hop_s))
+        start += hop_s
+    return start
+
+
+def pipeline_schedule(profiles, transfers, first, end, cp, window, paths):
     """Schedule whole-stage tasks of each autoregressive micro-batch in FIFO order."""
     if first >= end:
         return (0.0, None, None, [0.0] * len(profiles[0][0]))
     stages = len(profiles[0][0])
     busy = [0.0] * stages
     stage_free = [0.0] * stages
-    link_free = [0.0] * max(0, stages-1)
+    link_free = {}
+    forward, feedback_path = paths
+    uses = Counter(link for path in (*forward, feedback_path) for link in path)
+    shared = {link: [] for link, count in uses.items() if count > 1}
     ready = [0.0] * len(profiles)
     first_done = None
     prior_done = done = 0.0
     for context in range(first, end):
+        if shared:
+            earliest = min(ready)
+            for slots in shared.values():
+                keep_from = max(0, bisect_right(slots, (earliest, math.inf)) - 1)
+                del slots[:keep_from]
         full_slots = (context+cp-1)//cp
         sliding_slots = (min(window,context)+cp-1)//cp if window else 1
         prior_done = done
-        for i, ((fixed, full_count, slide_count, attn), (relay, feedback)) in enumerate(zip(profiles, edges)):
+        for i, ((fixed, full_count, slide_count, attn), (relay, feedback)) in enumerate(zip(profiles, transfers)):
             a, b = attn.seconds(full_slots), attn.seconds(sliding_slots)
             arrival = ready[i]
             for stage in range(stages):
@@ -395,9 +463,8 @@ def pipeline_schedule(profiles, edges, first, end, cp, window):
                 stage_free[stage] = finish
                 busy[stage] += duration
                 if stage < stages-1:
-                    arrival = max(finish, link_free[stage]) + relay[stage]
-                    link_free[stage] = arrival
-            ready[i] = finish + feedback
+                    arrival = schedule_transfer(finish, forward[stage], relay, link_free, shared)
+            ready[i] = schedule_transfer(finish, feedback_path, feedback, link_free, shared)
             done = finish  # FIFO last-stage order preserves micro-batch completion order.
         if first_done is None:
             first_done = done
@@ -405,11 +472,19 @@ def pipeline_schedule(profiles, edges, first, end, cp, window):
 
 
 def candidate(mode, model, workload, chip, net):
-    stages, cp, mbs, layers = layout = mode_layout(mode, model, workload.batch_size)
+    topology = net.topology
+    try:
+        stages, cp, mbs, layers = layout = mode_layout(mode, model, workload.batch_size, topology)
+    except ValueError as error:
+        return {"parallelism": mode, "status": "unsupported", "reason": str(error), "decode_latency_ms": None,
+                "decode_tps": None, "first_step_ms": None, "last_step_ms": None, "last_step_tps": None,
+                "microbatch_sizes": [], "tp_degree": None, "cp_degree": None, "pp_degree": None,
+                "peak_chiplet_gb": None, "peak_chiplet": None, "pipeline_hops": [], "feedback_hops": None,
+                "handoff": None, "stages": []}, None, None
     steps = workload.decode_steps
     peak, prompt_targets = placement(model, chip, net, layout, workload.batch_size,
                                      workload.input_seq_len, workload.input_seq_len+steps)
-    links = boundaries(stages)
+    forward, feedback = pipeline_paths(stages, topology)
     profiles, relays, work = {}, {}, {}
     kinds = tuple(dict.fromkeys(model.spec.layers))
     for m in set(mbs):
@@ -424,14 +499,13 @@ def candidate(mode, model, workload, chip, net):
             sliding.append(sum(k=="sliding" for _,k in layers[index]))
             full.append(len(layers[index])-sliding[-1])
             blocks.append((local, prefix, suffix, shard.attention()))
-        # The topology for PP and TP+PP has one dedicated bridge per boundary.
-        relays[m] = (tuple(net.point_to_point(a, b, m*model.spec.hidden*BF16) for a,b in links[:-1]),
-                      net.point_to_point(*links[-1], m*INT32) if links else 0.0)
+        relays[m] = (m * model.spec.hidden * BF16 / net.d2d_bw + net.startup,
+                     m * INT32 / net.d2d_bw + net.startup)
         profiles[m] = (fixed, full, sliding, blocks[0][-1])
         work[m] = blocks
     end, first, last, busy = pipeline_schedule([profiles[m] for m in mbs], [relays[m] for m in mbs],
                                                workload.input_seq_len+1, workload.final_seq_len,
-                                               cp, model.spec.window)
+                                               cp, model.spec.window, (forward, feedback))
     bottleneck_chip = max(peak, key=peak.get)
     peak_gb = peak[bottleneck_chip]
     status = "not_run" if not steps else ("oom" if peak_gb > chip.hbm_gb else "ok")
@@ -440,20 +514,21 @@ def candidate(mode, model, workload, chip, net):
         dq_s = sum(op.dq_s for m in mbs for _,k in layers[i] for op in work[m][i][0][k])
         d2d_s = sum(op.d2d_s for m in mbs for _,k in layers[i] for op in work[m][i][0][k])
         d2d_s += sum(op.d2d_s for m in mbs for ops in work[m][i][1:3] for op in ops)
-        boundary_s = sum(relays[m][0][i] for m in mbs) * steps if i < len(stages)-1 else 0
-        stage_metrics.append({"stage": i+1, "chiplets": [coordinates(node) for node in group],
+        boundary_s = sum(relays[m][0] for m in mbs) * len(forward[i]) * steps if i < len(forward) else 0
+        stage_metrics.append({"stage": i+1, "chiplets": [topology.coordinates(node) for node in group],
                               "busy_ms": busy[i]*MS, "idle_ms": max(0,end-busy[i])*MS,
                               "weight_dequantization_simd_ms": dq_s*steps*MS,
                               "collective_service_ms": d2d_s*steps*MS,
                               "outgoing_pipeline_service_ms": boundary_s*MS,
                               "peak_chiplet_gb": max(peak[node] for node in group)})
-    return {"parallelism": mode, "status": status, "decode_latency_ms": end*MS,
+    return {"parallelism": mode, "status": status, "reason": None, "decode_latency_ms": end*MS,
             "decode_tps": workload.batch_size*steps/end if end else None,
             "first_step_ms": first*MS if first is not None else None,
             "last_step_ms": last*MS if last is not None else None,
             "last_step_tps": workload.batch_size/last if last else None,
             "microbatch_sizes": list(mbs), "tp_degree": len(stages[0]), "cp_degree": cp,
-            "pp_degree": len(stages), "peak_chiplet_gb": peak_gb, "peak_chiplet": coordinates(bottleneck_chip),
+            "pp_degree": len(stages), "peak_chiplet_gb": peak_gb, "peak_chiplet": topology.coordinates(bottleneck_chip),
+            "pipeline_hops": list(map(len, forward)), "feedback_hops": len(feedback),
             "handoff": handoff(model,chip,net,prompt_targets,workload.batch_size,workload.input_seq_len)
             if steps else None, "stages": stage_metrics}, work, layout
 
@@ -461,7 +536,7 @@ def candidate(mode, model, workload, chip, net):
 def evaluate(model, workload, chip, net):
     cases = [candidate(mode, model, workload, chip, net) for mode in MODES]
     feasible = [case for case in cases if case[0]["status"] == "ok"]
-    ran = [case for case in cases if case[0]["status"] != "not_run"]
+    ran = [case for case in cases if case[0]["status"] in ("ok", "oom")]
     # Prefer TP+PP on an exact tie. Keep an explicitly hypothetical case if all modes are OOM.
     order = lambda case: (case[0]["decode_latency_ms"], case[0]["parallelism"] != "tp+pp")
     chosen = min(feasible or ran, key=order) if ran else None

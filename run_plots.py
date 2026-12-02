@@ -6,6 +6,8 @@ from matplotlib import rc_context
 from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 
+from run_reporting import COMPARISON_PHASES
+
 PHASE_COLORS = {"prefill": "#2563eb", "decode": "#c16612", "end_to_end": "#087e78"}
 LAYER_COLORS = {"full": "#2563eb", "full_dense": "#2563eb", "sliding": "#087e78",
                 "embedding": "#64748b", "output": "#64748b"}
@@ -33,8 +35,8 @@ def phase_metrics_figure(summary):
         values = [summary["prefill"][metric], summary["decode"][metric],
                   summary["end_to_end"][end_to_end_metric]]
         tick_labels = labels
-        if metric == "latency_ms" and values[-1] >= 1000:
-            values = [value / 1000 for value in values]
+        if metric == "latency_ms" and (values[-1] or 0) >= 1000:
+            values = [value / 1000 if value is not None else None for value in values]
             title = "Latency (s)"
         if metric.startswith("tokens_"):
             tick_labels = ("Prefill\n(prompt)", "Decode", "End-to-end")
@@ -109,7 +111,7 @@ def layer_figure(layers, phases):
 
 
 def write_plots(directory, summary, rows, layers):
-    phases = ("prefill", "decode") if summary["decode"]["steps"] else ("prefill",)
+    phases = ("prefill", "decode") if summary["decode"]["tokens"] else ("prefill",)
     charts = {
         "phase_metrics.svg": phase_metrics_figure(summary),
         "operation_breakdown.svg": operation_figure(rows, phases),
@@ -123,6 +125,27 @@ def write_plots(directory, summary, rows, layers):
             if summary["status"] == "oom":
                 figure.suptitle(f"{figure.get_suptitle()}\nOOM — estimates assume sufficient HBM")
             figure.savefig(directory / filename)
+
+
+def write_comparison_plot(directory, rows):
+    figure = Figure(figsize=(11, 8), layout="constrained")
+    figure.suptitle("Accelerator comparison")
+    metrics = (("latency_ms", "Latency (ms)"), ("tokens_per_second", "Tokens/s"),
+               ("tokens_per_joule", "Tokens/J"))
+    labels = [row["accelerator"].upper() for row in rows]
+    for (phase, name, _), axes in zip(COMPARISON_PHASES, figure.subplots(3, 3)):
+        for (metric, title), axis in zip(metrics, axes):
+            values = [row[f"{phase}_{metric}"] if row["status"] == "ok" else None for row in rows]
+            bars = axis.bar(labels, [value or 0 for value in values], color=PHASE_COLORS[phase])
+            axis.bar_label(bars, labels=[bar_label(value) if row["status"] == "ok" else row["status"].upper()
+                                         for row, value in zip(rows, values)], fontsize=7, padding=3)
+            axis.set_title(f"{name} | {title}", fontsize=9)
+            axis.tick_params(axis="x", labelsize=8)
+            axis.margins(y=.26)
+            axis.grid(axis="y", alpha=.22)
+            axis.set_axisbelow(True)
+    with rc_context({"svg.fonttype": "none"}):
+        figure.savefig(directory / "comparison.svg")
 
 
 DSE_COLORS = {"tp": "#2563eb", "pp": "#c16612", "tp+cp": "#087e78", "tp+pp": "#8561c5"}
@@ -147,8 +170,8 @@ def write_dse_plot(directory, results, modes):
                                    for row in points], marker="*", s=75, color="#111827",
                          zorder=4, label="DSE selected")
             for row in points:
-                if row["status"] == "oom":
-                    axis.annotate("OOM", (row["batch_size"], 0), xytext=(0, 5), textcoords="offset points",
+                if row["status"] != "ok":
+                    axis.annotate(row["status"].upper(), (row["batch_size"], 0), xytext=(0, 5), textcoords="offset points",
                                   ha="center", fontsize=7, color="#991b1b")
             axis.set_xscale("log", base=2)
             axis.set_xticks(batches, labels=batches)
