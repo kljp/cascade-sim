@@ -2,6 +2,13 @@
   "model": "GPT-OSS-120B",
   "accelerator": "rubin",
   "gpu_profile": "Rubin",
+  "system": {
+    "devices": 1,
+    "prefill_devices": 0,
+    "decode_devices": 1,
+    "parallelism": null,
+    "interconnect": null
+  },
   "status": "ok",
   "precision": {
     "preset": "bf16",
@@ -30,7 +37,6 @@
     "vector_tops": 130,
     "hbm_tbps": 22,
     "hbm_gb": 288,
-    "prefill_power_w": 2300,
     "decode_power_w": 2300,
     "tensor_efficiency": 1,
     "vector_efficiency": 1,
@@ -47,25 +53,12 @@
   "memory": {
     "capacity_gb": 288,
     "resident_weights_gb": 233.658313344,
-    "prefill_end_kv_cache_gb": 1.358954496,
     "final_kv_cache_gb": 29.641015296,
-    "prefill_peak_estimate_gb": 239.471722112,
     "decode_peak_estimate_gb": 265.312382592,
     "peak_estimate_gb": 265.312382592,
     "reserve_gb": 2,
     "oom_phases": [],
-    "shortfall_gb": 0.0
-  },
-  "prefill": {
-    "tokens": 32768,
-    "latency_ms": 88.13198824397874,
-    "tokens_per_second": 371805.97706802265,
-    "power_w": 2300,
-    "energy_j": 202.70357296115108,
-    "tokens_per_joule": 161.6547726382707,
-    "ttft_ms": 88.13198824397874,
-    "chunks": 1,
-    "overlap_saved_ms": 0.0
+    "shortfall_gb": 0
   },
   "decode": {
     "tokens": 767200,
@@ -78,12 +71,5 @@
     "mean_tpot_ms": 11.292985012363694,
     "first_step_ms": 10.650237713454546,
     "last_step_ms": 11.93573231127284
-  },
-  "end_to_end": {
-    "latency_ms": 270837.4476596635,
-    "energy_j": 622926.1296172261,
-    "generated_tokens": 767232,
-    "generated_tokens_per_second": 2832.8135810972117,
-    "generated_tokens_per_joule": 1.231658078737918
   }
 }
