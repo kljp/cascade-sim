@@ -1,0 +1,67 @@
+{
+  "model": "GPT-OSS-120B",
+  "gpu_profile": "Rubin / CASCADE research baseline with CLI overrides",
+  "workload": {
+    "input_seq_len": 8192,
+    "final_seq_len": 100000,
+    "batch_size": 8
+  },
+  "gpu_parameters": {
+    "tensor_tflops": 4000,
+    "vector_tops": 130,
+    "hbm_tbps": 22,
+    "hbm_gb": 288,
+    "prefill_power_w": 2300,
+    "decode_power_w": 2300,
+    "tensor_efficiency": 1,
+    "vector_efficiency": 1,
+    "hbm_efficiency": 1,
+    "launch_us": 0,
+    "reserve_gb": 2
+  },
+  "model_options": {
+    "prefill_chunk_size": 2048,
+    "prefill_query_tile": 64,
+    "overlap_prefill_kv_write": true
+  },
+  "memory": {
+    "capacity_gb": 288,
+    "resident_weights_gb": 65.248815744,
+    "prefill_end_kv_cache_gb": 2.45366784,
+    "final_kv_cache_gb": 29.528653824,
+    "prefill_peak_estimate_gb": 70.92971072,
+    "decode_peak_estimate_gb": 96.780733056,
+    "peak_estimate_gb": 96.780733056,
+    "reserve_gb": 2
+  },
+  "prefill": {
+    "tokens": 65536,
+    "latency_ms": 207.24856012763928,
+    "tokens_per_second": 316219.3260094931,
+    "power_w": 2300,
+    "energy_j": 476.67168829357036,
+    "tokens_per_joule": 137.4866634823883,
+    "ttft_ms": 207.24856012763928,
+    "chunks": 4,
+    "overlap_saved_ms": 0.21962900945454525
+  },
+  "decode": {
+    "tokens": 734456,
+    "latency_ms": 137211.04401820467,
+    "tokens_per_second": 5352.746969132857,
+    "power_w": 2300,
+    "energy_j": 315585.4012418707,
+    "tokens_per_joule": 2.327281290927329,
+    "steps": 91807,
+    "mean_tpot_ms": 1.4945597178668801,
+    "first_step_ms": 0.879225829867264,
+    "last_step_ms": 2.109893605866496
+  },
+  "end_to_end": {
+    "latency_ms": 137418.2925783323,
+    "energy_j": 316062.0729301643,
+    "generated_tokens": 734464,
+    "generated_tokens_per_second": 5344.732394934501,
+    "generated_tokens_per_joule": 2.323796693449783
+  }
+}
