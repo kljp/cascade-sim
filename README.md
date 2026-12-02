@@ -91,7 +91,8 @@ Each run saves its own results under `results/<UTC-timestamp>_<run-name>/`. Omit
 | `summary.json` | Run ID and UTC start time, effective model and GPU settings, precision by component, OOM status, stage metrics, and estimated HBM use |
 | `operation_breakdown.csv` | Phase and layer breakdown by operation, including latency, FLOPs, HBM traffic, and bottlenecks |
 | `layer_breakdown.csv` | Totals for each Transformer layer, the embedding, and the output head |
-| `parallelism_candidates.csv` | CASCADE's four mode results and selected mode |
+| `parallelism_candidates.csv` | CASCADE's end-to-end mapping results and selected mapping |
+| `package_parallelism_candidates.csv` | The four local modes for each package in a multi-device CASCADE run |
 | `cascade_stages.csv` | CASCADE stage busy and idle time, collective and boundary service time, peak local HBM, and weight dequantization SIMD time |
 
 In generation runs, decode throughput counts generated tokens after the first token. With prefill enabled, its throughput counts input tokens across the batch and end-to-end throughput counts all generated tokens. Tokens/J uses the configured phase power. The [example reports](example_output/) show a decode-only Rubin run and a summary with prefill overlap enabled.
@@ -187,11 +188,13 @@ Set `--devices N` to model several Rubin GPUs or CASCADE decode packages as one 
 | Decoder | Parallelism | Default inter-device bandwidth per direction |
 | --- | --- | ---: |
 | `rubin` | TP across all decode GPUs | NVLink, 1,800 GB/s per GPU |
-| `cascade` | PP across packages, with four-chiplet TP groups inside each package | PCIe, 128 GB/s per boundary |
+| `cascade` | PP across packages, with TP, PP, TP+CP, or TP+PP inside each package | PCIe, 128 GB/s per boundary |
 
 The defaults use the directional rates in [CASCADE Table 2](https://arxiv.org/html/2611.40808v1). Rubin uses a logical ring for NVLink collectives. The model checks peak memory per GPU, shards the FFNs and attention heads, and replicates KV heads when the TP degree exceeds the number of KV heads. The operation breakdown reports NVLink bytes per rank and time for embedding and layer All-Reduce operations and the final token-candidate All-Gather.
 
-CASCADE distributes consecutive layers across the packages. For the default package geometry, four packages provide 16 pipeline stages with local TP4. The model sends activations across a PCIe boundary when the next stage is on a different package. Token IDs travel back along the chain for the next decode step. Transfers include local D2D routes between the stages and PCIe ports. The stage and system summaries report inter-package PCIe service time during decode. For one CASCADE package, the simulator chooses among the local parallelism modes.
+CASCADE distributes consecutive layers across the packages and uses the same microbatch split for all candidate mappings. It evaluates all four modes on each package's own layer slice. The end-to-end scheduler compares the four uniform mappings and the mapping assembled from the fastest feasible local choices when those choices differ. It selects the feasible mapping with the smallest decode makespan, including PCIe latency, and records the mode of each package. Modes that require more stages than layers in a package slice are unsupported for that slice.
+
+Activations cross PCIe when the next stage is on a different package. Token IDs travel back along the chain for the next decode step. Transfers include local D2D routes between the stages and PCIe ports. TP and CP collectives stay inside each package. The stage and system summaries report inter-package PCIe service time during decode.
 
 With `--prefill on`, the dedicated Rubin GPU is in addition to the `--devices` decoders. The prompt KV handoff assumes a shared 128 GB/s PCIe source link. For GPU decoders, it carries each rank's KV shard, including replicas. CASCADE distributes KV from its ingress chiplets over D2D. The handoff is reported separately from decode. Decode energy uses the sum of the participating decode device powers.
 

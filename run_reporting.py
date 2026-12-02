@@ -53,7 +53,7 @@ def comparison_rows(reports):
                "reason": report.get("reason"), "output_directory": report["run"]["output_directory"]}
         system = report.get("system", {})
         row.update(devices=system.get("devices"), interconnect=system.get("interconnect"),
-                   device_parallelism=system.get("parallelism"))
+                   device_parallelism=system.get("parallelism"), package_modes=system.get("package_modes"))
         precision = report.get("precision", {})
         for field in ("stored_precision", "compute_precision", "kv_cache_stored_precision", "kv_cache_compute_precision"):
             row[field] = precision.get(field)
@@ -96,6 +96,8 @@ def format_comparison(report):
             mode = (row["parallelism"] or "none").upper()
             lines.append(f"{name}: {row['devices'] or 1} package(s), {row['chiplets']} chiplets per package | "
                          f"Selected parallelism: {mode}")
+            if row.get("package_modes"):
+                lines.append(f"{name}: Package modes: {', '.join(mode.upper() for mode in row['package_modes'])}")
         if row["interconnect"]:
             lines.append(f"{name}: {row['device_parallelism'].upper()} across {row['devices']} devices | "
                          f"Interconnect: {row['interconnect'].upper()}")
@@ -175,6 +177,10 @@ def format_report(summary):
                 if candidate.get("pp_boundary_service_ms"):
                     lines.append(f"    PP boundary: {display_number(candidate['pp_boundary_service_ms'])} ms service, "
                                  f"{display_number(candidate['pp_boundary_exposed_ms'])} ms exposed")
+        for trial in summary.get("package_parallelism_candidates", []):
+            if trial["selected_in_system"]:
+                lines.append(f"  Package {trial['device']}, layers {trial['layer_start']}–{trial['layer_end']}: "
+                             f"{trial['parallelism'].upper()}")
     if summary.get("kv_handoff"):
         lines.append(f"PCIe KV handoff (ms): {display_number(summary['kv_handoff']['latency_ms'])}")
     lines.extend((

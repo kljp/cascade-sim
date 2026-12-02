@@ -196,7 +196,8 @@ def parallelism_figure(candidates, selected):
     figure = Figure(figsize=(7.8, 3.8), layout="constrained")
     axis = figure.subplots()
     figure.suptitle("CASCADE parallelism candidates")
-    colors = [DSE_COLORS[c["parallelism"]] if c["status"] == "ok" else "#d4d4d4" for c in candidates]
+    colors = [DSE_COLORS.get(c["parallelism"], "#256c4c") if c["status"] == "ok" else "#d4d4d4"
+              for c in candidates]
     bars = axis.bar([c["parallelism"].upper() for c in candidates],
                     [c["decode_tps"] if c["status"] == "ok" else 0 for c in candidates], color=colors)
     labels = [f"{c['decode_tps']:,.1f}" + (" selected" if c["parallelism"] == selected else "")

@@ -538,8 +538,10 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
     unsupported = False
     decode_power = gpu.decode_power_w * devices
     if cascade:
+        package_trials = []
         candidates, chosen = evaluate(model, workload, gpu, cascade_network, include_handoff=prefill,
-                                       attention_options=attention_options, gemm_tile=gemm_tile)
+                                       attention_options=attention_options, gemm_tile=gemm_tile,
+                                       package_trials=package_trials)
         best = chosen[0] if chosen else None
         memory = cascade_memory(gpu, best, chiplet_count, devices)
         unsupported = bool(steps and best is None)
@@ -584,7 +586,14 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
                       bandwidth_gbps_per_direction=tp.nvlink_gbps, hop_ns=tp.hop_ns,
                       nvlink_decode_ms=math.fsum(row["nvlink_ms"] for row in decode))
     if cascade and devices > 1:
+        selected_modes = best["package_modes"] if feasible else None
+        cascade_report["package_parallelism_candidates"] = [
+            {**row, "selected_in_system": selected_modes is not None
+             and selected_modes[row["device"] - 1] == row["parallelism"]} for row in package_trials
+        ]
         system.update(parallelism="pp", pp_degree=devices, interconnect="pcie",
+                      package_modes=selected_modes,
+                      estimated_package_modes=best["package_modes"] if best else None,
                       bandwidth_gbps_per_direction=cascade_network.pcie_gbps, hop_ns=cascade_network.pcie_hop_ns,
                       pcie_decode_service_ms=best["pcie_service_ms"] if best else None,
                       pcie_decode_bytes=best["pcie_bytes"] if best else None)
@@ -694,6 +703,8 @@ def write_reports(directory, summary_json, rows):
         ]
         if stages:
             write_csv(directory / "cascade_stages.csv", stages)
+    if summary.get("package_parallelism_candidates"):
+        write_csv(directory / "package_parallelism_candidates.csv", summary["package_parallelism_candidates"])
     layers = layer_breakdown(rows)
     if layers:
         write_csv(directory / "layer_breakdown.csv", layers)
