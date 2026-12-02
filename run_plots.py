@@ -6,7 +6,7 @@ from matplotlib import rc_context
 from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 
-from run_reporting import COMPARISON_PHASES
+from run_reporting import COMPARISON_PHASES, comparison_phases
 
 PHASE_COLORS = {"prefill": "#2563eb", "decode": "#c16612", "end_to_end": "#087e78"}
 LAYER_COLORS = {"full": "#2563eb", "full_dense": "#2563eb", "sliding": "#087e78",
@@ -22,8 +22,7 @@ def bar_label(value):
 
 
 def phase_metrics_figure(summary):
-    groups = ("prefill", "decode", "end_to_end")
-    labels = ("Prefill", "Decode", "End-to-end")
+    phases = [(key, label, prefix) for key, label, prefix in COMPARISON_PHASES if key in summary]
     figure = Figure(figsize=(11, 3.8), layout="constrained")
     figure.suptitle("Phase metrics")
     for axis, metric, title in zip(
@@ -31,17 +30,15 @@ def phase_metrics_figure(summary):
         ("latency_ms", "tokens_per_second", "tokens_per_joule"),
         ("Latency (ms)", "Throughput (tokens/s)", "Energy efficiency (tokens/J)"),
     ):
-        end_to_end_metric = "generated_" + metric if metric.startswith("tokens_") else metric
-        values = [summary["prefill"][metric], summary["decode"][metric],
-                  summary["end_to_end"][end_to_end_metric]]
-        tick_labels = labels
-        if metric == "latency_ms" and (values[-1] or 0) >= 1000:
+        values = [summary[key][prefix + metric if metric.startswith("tokens_") else metric]
+                  for key, _, prefix in phases]
+        tick_labels = ["Prefill\n(prompt)" if key == "prefill" and metric.startswith("tokens_") else label
+                       for key, label, _ in phases]
+        if metric == "latency_ms" and max(value or 0 for value in values) >= 1000:
             values = [value / 1000 if value is not None else None for value in values]
             title = "Latency (s)"
-        if metric.startswith("tokens_"):
-            tick_labels = ("Prefill\n(prompt)", "Decode", "End-to-end")
         bars = axis.bar(tick_labels, [value or 0 for value in values],
-                        color=[PHASE_COLORS[phase] for phase in groups], width=0.62)
+                        color=[PHASE_COLORS[key] for key, _, _ in phases], width=0.62)
         axis.bar_label(bars, labels=[bar_label(value) for value in values], padding=4, fontsize=9)
         axis.set_title(title)
         axis.margins(y=0.20)
@@ -111,12 +108,11 @@ def layer_figure(layers, phases):
 
 
 def write_plots(directory, summary, rows, layers):
-    phases = ("prefill", "decode") if summary["decode"]["tokens"] else ("prefill",)
-    charts = {
-        "phase_metrics.svg": phase_metrics_figure(summary),
-        "operation_breakdown.svg": operation_figure(rows, phases),
-        "layer_breakdown.svg": layer_figure(layers, phases),
-    }
+    phases = tuple(dict.fromkeys(row["phase"] for row in rows))
+    charts = {"phase_metrics.svg": phase_metrics_figure(summary)}
+    if phases:
+        charts["operation_breakdown.svg"] = operation_figure(rows, phases)
+        charts["layer_breakdown.svg"] = layer_figure(layers, phases)
     if "parallelism_candidates" in summary:
         charts["parallelism_dse.svg"] = parallelism_figure(
             summary["parallelism_candidates"], summary["parallelism"])
@@ -128,12 +124,13 @@ def write_plots(directory, summary, rows, layers):
 
 
 def write_comparison_plot(directory, rows):
-    figure = Figure(figsize=(11, 8), layout="constrained")
+    phases = comparison_phases(rows)
+    figure = Figure(figsize=(11, 2.7 * len(phases)), layout="constrained")
     figure.suptitle("Configuration comparison")
     metrics = (("latency_ms", "Latency (ms)"), ("tokens_per_second", "Tokens/s"),
                ("tokens_per_joule", "Tokens/J"))
     labels = [row.get("configuration") or row["accelerator"] for row in rows]
-    for (phase, name, _), axes in zip(COMPARISON_PHASES, figure.subplots(3, 3)):
+    for (phase, name, _), axes in zip(phases, figure.subplots(len(phases), 3, squeeze=False)):
         for (metric, title), axis in zip(metrics, axes):
             values = [row[f"{phase}_{metric}"] if row["status"] == "ok" else None for row in rows]
             bars = axis.bar(labels, [value or 0 for value in values], color=PHASE_COLORS[phase])

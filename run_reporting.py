@@ -45,6 +45,8 @@ COMPARISON_METRICS = ("latency_ms", "tokens_per_second", "tokens_per_joule", "en
 
 def comparison_rows(reports):
     rows = []
+    phases = tuple(spec for spec in COMPARISON_PHASES if spec[0] == "decode"
+                   or any(spec[0] in report for report in reports.values()))
     for configuration, report in reports.items():
         row = {"configuration": configuration, "accelerator": report["accelerator"], "status": report["status"],
                "parallelism": report.get("parallelism"), "chiplets": report.get("package_parameters", {}).get("chiplets"),
@@ -55,13 +57,17 @@ def comparison_rows(reports):
         precision = report.get("precision", {})
         for field in ("stored_precision", "compute_precision", "kv_cache_stored_precision", "kv_cache_compute_precision"):
             row[field] = precision.get(field)
-        for phase, _, prefix in COMPARISON_PHASES:
+        for phase, _, prefix in phases:
             values = report.get(phase, {})
             for metric in COMPARISON_METRICS:
                 key = prefix + metric if metric.startswith("tokens_") else metric
                 row[f"{phase}_{metric}"] = values.get(key)
         rows.append(row)
     return rows
+
+
+def comparison_phases(rows):
+    return tuple(spec for spec in COMPARISON_PHASES if f"{spec[0]}_latency_ms" in rows[0])
 
 
 def format_comparison(report):
@@ -74,7 +80,7 @@ def format_comparison(report):
              f"Run: {report['run']['id']} | Results: {report['run']['output_directory']}",
              f"Prompt: {workload['input_seq_len']:,} | Final length: {workload['final_seq_len']:,} | "
              f"Batch: {workload['batch_size']:,}"]
-    for phase, label, _ in COMPARISON_PHASES:
+    for phase, label, _ in comparison_phases(rows):
         lines.extend(("", label,
                       f"{'Configuration':<{width}}{'Status':<14}{'Latency (ms)':>16}{'Tokens/s':>16}{'Tokens/J':>14}"))
         for row in rows:
@@ -149,14 +155,16 @@ def format_report(summary):
                 lines.append(f"  {mode:<6} {candidate['status'].upper():<8} "
                              f"{display_number(candidate['decode_tps'])} tokens/s, "
                              f"peak {display_number(candidate['peak_chiplet_gb'])} GB/chiplet")
-        if summary["kv_handoff"]:
-            lines.append(f"  PCIe KV handoff (ms): {display_number(summary['kv_handoff']['latency_ms'])}")
+    if summary.get("kv_handoff"):
+        lines.append(f"PCIe KV handoff (ms): {display_number(summary['kv_handoff']['latency_ms'])}")
     lines.extend((
         "",
         f"{'Phase':<12}{'Tokens':>12}{'Latency (ms)':>16}{'Tokens/s':>16}"
         f"{'Energy (J)':>16}{'Tokens/J':>14}",
     ))
     for key, label, prefix in COMPARISON_PHASES:
+        if key not in summary:
+            continue
         phase = summary[key]
         lines.append(
             f"{label:<12}{phase[prefix + 'tokens']:>12,}"
@@ -165,14 +173,19 @@ def format_report(summary):
             f"{display_number(phase['energy_j']):>16}"
             f"{display_number(phase[prefix + 'tokens_per_joule']):>14}"
         )
+    lines.append("")
+    if "prefill" in summary:
+        lines.append(f"TTFT (ms): {display_number(summary['prefill']['ttft_ms'])}")
     lines.extend((
-        "",
-        f"TTFT (ms): {display_number(summary['prefill']['ttft_ms'])}",
         f"Mean TPOT (ms): {display_number(summary['decode']['mean_tpot_ms'])}",
-        f"Peak HBM ({'GB/chiplet' if 'parallelism' in summary else 'GB'}): "
+        f"Decode peak HBM ({'GB/chiplet' if 'parallelism' in summary else 'GB/GPU'}): "
         f"{display_number(summary['memory']['peak_estimate_gb'])}"
         f" / {summary['memory']['capacity_gb']:g}",
     ))
+    if "prefill" in summary:
+        memory = summary["memory"]
+        lines.append(f"Prefill peak HBM (GB/GPU): {display_number(memory['prefill_peak_estimate_gb'])}"
+                     f" / {memory['prefill_capacity_gb']:g}")
     if summary["status"] == "oom":
         phases = ", ".join(summary["memory"]["oom_phases"])
         lines.append(f"OOM in {phases}. HBM shortfall (GB): {display_number(summary['memory']['shortfall_gb'])}")

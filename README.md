@@ -14,7 +14,7 @@ python3 -m pip install -r requirements.txt
 
 ## Quick start
 
-Run the default accelerator, CASCADE, with GPT-OSS-120B, batch 32, 1,024 prompt tokens, and a final length of 25,000 tokens. The example uses BF16 and maximum-distinct expert routing.
+Run the default accelerator, CASCADE, with GPT-OSS-120B, batch 32, 1,024 prompt tokens, and a final length of 25,000 tokens. The example uses BF16 and maximum-distinct expert routing and reports decode only.
 
 ```bash
 python3 cascade_sim.py \
@@ -33,6 +33,8 @@ python3 cascade_sim.py \
 | `--input-seq-len` | Prompt tokens per request |
 | `--final-seq-len` | Prompt plus generated tokens per request, up to 131,072 |
 | `--batch-size` | Number of equal-length requests in the batch |
+
+`--prefill off` is the default. Decode starts with the prompt KV cache and the first generated token available. Add `--prefill on` to include prefill on a dedicated Rubin GPU, the PCIe KV handoff, and end-to-end metrics. The selected accelerator always performs decode.
 
 ### Models, accelerators, and precision
 
@@ -67,7 +69,7 @@ The simulator defaults to `--expert-routing expected`. It assumes each token ind
 Use `--help` to list hardware overrides and model options. Useful options include:
 
 - `--hbm-tbps` and `--tensor-tflops` to change the hardware profile.
-- `--prefill-power-w` and `--decode-power-w` to use different average power for each phase.
+- `--prefill-power-w` to override the dedicated Rubin GPU's 2,300 W prefill power. Use `--decode-power-w` to override power per decode GPU or CASCADE package.
 - `--prefill-chunk-size` to adjust prefill chunking, which defaults to 2,048 tokens per request.
 - `--overlap-prefill-kv-write` to estimate the ideal overlap between full attention and KV cache writes during prefill. Both operations share the same HBM bandwidth.
 
@@ -85,7 +87,7 @@ Each run saves its own results under `results/<UTC-timestamp>_<run-name>/`. Omit
 | `parallelism_candidates.csv` | CASCADE's four mode results and selected mode |
 | `cascade_stages.csv` | CASCADE stage busy and idle time, collective and boundary service time, peak local HBM, and weight dequantization SIMD time |
 
-Prefill throughput counts input tokens across the batch. Prefill also produces the first generated token, and decode throughput counts subsequent generated tokens. End-to-end throughput counts all generated tokens. Tokens/J uses the configured phase power. The [example reports](example_output/) use the same BF16 workload on Rubin.
+Decode throughput counts generated tokens after the first token. With prefill enabled, its throughput counts input tokens across the batch and end-to-end throughput counts all generated tokens. Tokens/J uses the configured phase power. The [example reports](example_output/) show a decode-only Rubin run and a summary with prefill overlap enabled.
 
 If the estimated peak exceeds HBM capacity, the run completes with `status: "oom"`. The report lists the affected phases and the capacity shortfall. CSVs mark the run as OOM, and SVGs label performance as estimates assuming sufficient HBM.
 
@@ -95,7 +97,7 @@ Use `--plots` to save the following charts for an individual run.
 
 | SVG | Contents |
 | --- | --- |
-| `phase_metrics.svg` | Prefill, decode, and end-to-end latency, throughput, and tokens/J |
+| `phase_metrics.svg` | Latency, throughput, and tokens/J for each enabled phase |
 | `operation_breakdown.svg` | Service-time shares of the eight largest operations in each phase and the sum of the rest |
 | `layer_breakdown.svg` | Per-layer service time with separate colors for full and sliding-window attention |
 | `parallelism_dse.svg` | CASCADE's four mode results for this workload |
@@ -104,7 +106,7 @@ Use `--plots` to save the following charts for an individual run.
 
 A CASCADE run evaluates TP, PP, TP+CP, and TP+PP. It selects the feasible mode with the shortest full decode duration, with TP+PP preferred on an exact tie. It schedules every decode step and measures through completion of the last micro-batch. In the default 16-chiplet package, TP+CP attention uses TP8/CP2 for GPT-OSS and GLM and TP4/CP4 for Qwen3. Results include peak capacity per chiplet and both full-run and last-step decode throughput.
 
-The default 16-chiplet package uses 20 physical links across four local 2x2 rings and their four group bridges. Each direction has 128 GB/s. Rubin performs prefill, and the PCIe KV handoff is reported separately and included end to end. The default ingress chiplets are `(2,1)` and `(3,1)`. In CASCADE runs, throughput and capacity overrides apply per chiplet. Phase power overrides apply per participating GPU or package. Link bandwidth and latency are configurable.
+The default 16-chiplet package uses 20 physical links across four local 2x2 rings and their four group bridges. Each direction has 128 GB/s. The default PCIe ingress chiplets are `(2,1)` and `(3,1)`. In CASCADE runs, decode throughput and capacity overrides apply per chiplet. Link bandwidth and latency are configurable.
 
 ### Package size
 
@@ -122,9 +124,9 @@ Package tensor and SIMD peak rates, HBM capacity and bandwidth, and default deco
 python3 compare.py --config comparison.example.json --out-dir results/package-comparison
 ```
 
-Set the model and workload in `common`. Each named entry in `cases` selects one accelerator and can override shared settings such as precision and hardware rates. Use CLI option names without the leading `--`. Use JSON arrays for options with multiple values, such as `host-chiplets`. Use `true` for switches such as `plots`, or `null` to clear an inherited setting. For example, clear a shared `precision` preset before specifying independent weight or KV precision flags in a case. Shared chiplet and link options are passed only to CASCADE cases. Each case has its own output directory named after the case.
+Set the model and workload in `common`. Each named entry in `cases` selects one accelerator and can override shared settings such as precision and hardware rates. Use CLI option names without the leading `--`. Use JSON arrays for options with multiple values, such as `host-chiplets`. Use `"on"` or `"off"` for `prefill`, `true` for switches such as `plots`, or `null` to clear an inherited setting. For example, clear a shared `precision` preset before specifying independent weight or KV precision flags in a case. Shared chiplet and D2D options apply to CASCADE cases. Each case has its own output directory named after the case.
 
-The runner reads each case's `summary.json` and writes `comparison.csv`, `comparison.json`, and `comparison.svg` in the comparison directory. The SVG shows prefill, decode, and end-to-end latency, throughput, and energy efficiency. OOM and unsupported configurations appear as statuses. Failed configurations are reported individually, and remaining cases still run.
+The runner reads each case's `summary.json` and writes `comparison.csv`, `comparison.json`, and `comparison.svg` in the comparison directory. The SVG compares decode latency, throughput, and energy efficiency, plus prefill and end-to-end metrics for cases with prefill enabled. OOM and unsupported configurations appear as statuses. Failed configurations are reported individually, and remaining cases still run.
 
 To redraw the comparison using the saved results, run `python3 compare.py --replot results/package-comparison`.
 
@@ -142,16 +144,24 @@ The sweep defaults to BF16, maximum-distinct expert routing, and 1,024 prompt to
 
 Set `--devices N` to model several Rubin GPUs or CASCADE decode packages as one system. Each request still contributes to the same global batch. The default is one device.
 
-| Accelerator | Prefill | Decode | Default inter-device bandwidth per direction |
-| --- | --- | --- | ---: |
-| `rubin` | TP across all Rubin GPUs | TP across all Rubin GPUs | NVLink, 1,800 GB/s per GPU |
-| `cascade` | One Rubin GPU | PP across CASCADE packages, with four-chiplet TP groups inside each package | PCIe, 128 GB/s per boundary |
+| Decoder | Parallelism | Default inter-device bandwidth per direction |
+| --- | --- | ---: |
+| `rubin` | TP across all decode GPUs | NVLink, 1,800 GB/s per GPU |
+| `cascade` | PP across packages, with four-chiplet TP groups inside each package | PCIe, 128 GB/s per boundary |
 
 The defaults use the directional rates in [CASCADE Table 2](https://arxiv.org/html/2611.40808v1). Rubin uses a logical ring for NVLink collectives. The model checks peak memory per GPU, shards the FFNs and attention heads, and replicates KV heads when the TP degree exceeds the number of KV heads. The operation breakdown reports NVLink bytes per rank and time for embedding and layer All-Reduce operations and the final token-candidate All-Gather.
 
-CASCADE distributes consecutive layers across the packages. For the default package geometry, four packages provide 16 pipeline stages with local TP4. The model sends activations across a PCIe boundary when the next stage is on a different package. Token IDs travel back along the chain for the next decode step. Transfers include local D2D routes between the stages and PCIe ports. The initial KV handoff shares one Rubin-side PCIe bandwidth budget across the packages. The stage and system summaries report inter-package PCIe service time, separately from the initial handoff. When running one CASCADE package, the simulator still chooses among the local parallelism modes.
+CASCADE distributes consecutive layers across the packages. For the default package geometry, four packages provide 16 pipeline stages with local TP4. The model sends activations across a PCIe boundary when the next stage is on a different package. Token IDs travel back along the chain for the next decode step. Transfers include local D2D routes between the stages and PCIe ports. The stage and system summaries report inter-package PCIe service time during decode. For one CASCADE package, the simulator chooses among the local parallelism modes.
 
-Use `--nvlink-gbps` or `--pcie-gbps` to override the corresponding bandwidth. The startup latency defaults to zero and can be set with `--nvlink-hop-ns` or `--pcie-hop-ns`. Decode energy uses the sum of the participating device powers. CASCADE prefill uses one Rubin GPU's power.
+With `--prefill on`, the dedicated Rubin GPU is in addition to the `--devices` decoders. The prompt KV handoff assumes a shared 128 GB/s PCIe source link. For GPU decoders, it carries each rank's KV shard, including replicas. CASCADE distributes KV from its ingress chiplets over D2D. The handoff is reported separately from decode. Decode energy uses the sum of the participating decode device powers.
+
+| Link | Default fixed latency | Overrides |
+| --- | ---: | --- |
+| D2D | 15 ns per hop | `--d2d-hop-ns`, `--d2d-gbps` |
+| NVLink | 900 ns per collective round | `--nvlink-hop-ns`, `--nvlink-gbps` |
+| PCIe | 1,500 ns per hop | `--pcie-hop-ns`, `--pcie-gbps` |
+
+The simulator adds fixed latency to bandwidth time. For a D2D collective round, the fixed cost uses the longest routed path.
 
 ```bash
 python3 cascade_sim.py --accelerator rubin --devices 4 \
@@ -167,7 +177,7 @@ In a comparison config, set `devices` in each case to compare device counts unde
 
 Operation latency is the maximum of compute time and HBM transfer time, plus optional launch overhead. The default settings use dense peak rates and fixed phase power. Capacity includes resident weights, KV cache, an activation workspace estimate, and a configurable HBM reserve.
 
-CASCADE analytically estimates critical-rank operation costs and schedules stage and boundary-link availability across micro-batches. The raw operation times are service times and can overlap across stages. The decode summary uses the pipeline makespan. The PCIe handoff assumes streaming, with completion limited by the largest of its PCIe, D2D, and HBM write costs. Handoff energy uses both accelerators' configured power. The estimates use peak resource rates and configurable hop latency.
+CASCADE analytically estimates critical-rank operation costs and schedules stage and boundary-link availability across micro-batches. The raw operation times are service times and can overlap across stages. The decode summary uses the pipeline makespan. The PCIe handoff assumes streaming and takes the maximum of the applicable PCIe, D2D, and HBM write times. Handoff energy uses the configured power of the prefill GPU and the decode devices.
 
 ## Source and tests
 

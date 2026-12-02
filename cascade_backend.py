@@ -13,17 +13,19 @@ MODES = ("tp", "pp", "tp+cp", "tp+pp")
 GB = 10**9
 MS = 1000
 KV_TILE = 128
+DEFAULT_D2D_HOP_NS = 15
+DEFAULT_PCIE_HOP_NS = 1500
 
 
 @dataclass(frozen=True)
 class Network:
     d2d_gbps: float = 128
     pcie_gbps: float = 128
-    hop_ns: float = 0
+    hop_ns: float = DEFAULT_D2D_HOP_NS
     hosts: tuple[int, ...] | None = None
     topology: Topology = DEFAULT_TOPOLOGY
     devices: int = 1
-    pcie_hop_ns: float = 0
+    pcie_hop_ns: float = DEFAULT_PCIE_HOP_NS
 
     def __post_init__(self):
         if any(not math.isfinite(v) or v <= 0 for v in (self.d2d_gbps, self.pcie_gbps)):
@@ -523,7 +525,7 @@ def pipeline_schedule(profiles, transfers, first, end, cp, window):
     return done, first_done, done-prior_done, busy
 
 
-def candidate(mode, model, workload, chip, net):
+def candidate(mode, model, workload, chip, net, *, include_handoff=False):
     topology = net.topology
     try:
         stages, cp, mbs, layers = layout = mode_layout(mode, model, workload.batch_size, topology, net.devices)
@@ -533,7 +535,7 @@ def candidate(mode, model, workload, chip, net):
                 "microbatch_sizes": [], "tp_degree": None, "cp_degree": None, "pp_degree": None,
                 "peak_chiplet_gb": None, "peak_chiplet": None, "peak_device": None, "pipeline_hops": [],
                 "feedback_hops": None, "pcie_service_ms": None, "pcie_bytes": None,
-                "handoff": None, "stages": []}, None, None
+                "stages": []}, None, None
     steps = workload.decode_steps
     peak, prompt_targets = placement(model, chip, net, layout, workload.batch_size,
                                      workload.input_seq_len, workload.input_seq_len+steps)
@@ -583,7 +585,7 @@ def candidate(mode, model, workload, chip, net):
     pcie_bytes = workload.batch_size * (steps * pcie_forward_hops * model.spec.hidden * BF16
                                         + max(0, steps-1) * pcie_feedback_hops * INT32)
     feedback_pcie_s = sum(seconds for m in mbs for link, seconds in relays[m][1] if net.is_pcie(link))
-    return {"parallelism": mode, "status": status, "reason": None, "decode_latency_ms": end*MS,
+    result = {"parallelism": mode, "status": status, "reason": None, "decode_latency_ms": end*MS,
             "decode_tps": workload.batch_size*steps/end if end else None,
             "first_step_ms": first*MS if first is not None else None,
             "last_step_ms": last*MS if last is not None else None,
@@ -594,13 +596,15 @@ def candidate(mode, model, workload, chip, net):
             "pipeline_hops": list(map(len, forward)), "feedback_hops": len(feedback),
             "pcie_bytes": pcie_bytes, "pcie_service_ms": sum(stage["outgoing_pcie_service_ms"] for stage in stage_metrics)
             + feedback_pcie_s * max(0, steps-1) * MS,
-            "handoff": handoff(model,chip,net,prompt_targets,workload.batch_size,workload.input_seq_len)
-            if steps else None, "stages": stage_metrics}, work, layout
+            "stages": stage_metrics}
+    if include_handoff and steps:
+        result["handoff"] = handoff(model, chip, net, prompt_targets, workload.batch_size, workload.input_seq_len)
+    return result, work, layout
 
 
-def evaluate(model, workload, chip, net):
+def evaluate(model, workload, chip, net, *, include_handoff=False):
     modes = ("tp+pp",) if net.devices > 1 else MODES
-    cases = [candidate(mode, model, workload, chip, net) for mode in modes]
+    cases = [candidate(mode, model, workload, chip, net, include_handoff=include_handoff) for mode in modes]
     feasible = [case for case in cases if case[0]["status"] == "ok"]
     ran = [case for case in cases if case[0]["status"] in ("ok", "oom")]
     # Prefer TP+PP on an exact tie. Keep an explicitly hypothetical case if all modes are OOM.

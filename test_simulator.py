@@ -57,7 +57,7 @@ class ModelTests(unittest.TestCase):
     def test_phase_token_count_and_one_token_boundaries(self):
         batch, prompt = 3, 128
         for generated in (0, 1, 2, 3):
-            summary, rows = sim.simulate(sim.Workload(prompt, prompt + generated, batch))
+            summary, rows = sim.simulate(sim.Workload(prompt, prompt + generated, batch), prefill=True)
             self.assertEqual(summary["prefill"]["tokens"], batch * prompt)
             self.assertEqual(summary["decode"]["steps"], max(0, generated - 1))
             self.assertEqual(summary["end_to_end"]["generated_tokens"], batch * generated)
@@ -71,8 +71,9 @@ class ModelTests(unittest.TestCase):
 
     def test_overlap_savings_and_phase_totals(self):
         workload = sim.Workload(8192, 9000, 8)
-        baseline, serial = sim.simulate(workload, accelerator="rubin")
-        overlap, rows = sim.simulate(workload, accelerator="rubin", options=sim.Options(overlap_prefill_kv_write=True))
+        baseline, serial = sim.simulate(workload, accelerator="rubin", prefill=True)
+        overlap, rows = sim.simulate(workload, accelerator="rubin", prefill=True,
+                                     options=sim.Options(overlap_prefill_kv_write=True))
         savings = overlap["prefill"]["overlap_saved_ms"]
         self.assertGreater(savings, 0)
         self.assertAlmostEqual(baseline["prefill"]["latency_ms"] - overlap["prefill"]["latency_ms"], savings)
@@ -103,6 +104,23 @@ class ModelTests(unittest.TestCase):
         self.assertTrue(all(row["run_status"] == "oom" for row in rows))
         with self.assertRaisesRegex(ValueError, "input length"):
             sim.Workload(300, 200, 1)
+
+    def test_optional_prefill_uses_separate_capacity_and_leaves_decode_metrics_intact(self):
+        workload = sim.Workload(16_384, 16_386, 128)
+        decode, rows = sim.simulate(workload, accelerator="rubin", devices=4)
+        self.assertEqual(decode["status"], "ok")
+        self.assertEqual(decode["system"]["prefill_devices"], 0)
+        self.assertEqual({row["phase"] for row in rows}, {"decode"})
+        for key in ("prefill", "kv_handoff", "end_to_end"):
+            self.assertNotIn(key, decode)
+        complete, _ = sim.simulate(workload, accelerator="rubin", devices=4, prefill=True)
+        self.assertEqual(complete["status"], "oom")
+        self.assertEqual(complete["memory"]["oom_phases"], ["prefill"])
+        self.assertEqual(complete["decode"], decode["decode"])
+        self.assertEqual(complete["system"]["prefill_devices"], 1)
+        self.assertEqual(complete["system"]["prefill_accelerator"], "rubin")
+        self.assertEqual(complete["memory"]["prefill_capacity_gb"], 288)
+        self.assertEqual(complete["kv_handoff"]["pcie_hop_ns"], 1500)
 
     def test_model_layers_and_default_formats(self):
         workload = sim.Workload(8, 10, 1)

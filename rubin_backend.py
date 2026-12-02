@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from model_profiles import BF16, INT32
 
 DEFAULT_NVLINK_GBPS = 1800
+DEFAULT_NVLINK_HOP_NS = 900
 
 
 class UnsupportedPartitionError(ValueError):
@@ -16,7 +17,7 @@ class UnsupportedPartitionError(ValueError):
 class RubinTP:
     devices: int
     nvlink_gbps: float = DEFAULT_NVLINK_GBPS
-    hop_ns: float = 0
+    hop_ns: float = DEFAULT_NVLINK_HOP_NS
 
     def __post_init__(self):
         if type(self.devices) is not int or self.devices < 2:

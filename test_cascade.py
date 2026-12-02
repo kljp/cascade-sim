@@ -36,6 +36,11 @@ class CascadeTests(unittest.TestCase):
         self.assertEqual((total, first, last), (11, 7, 4))
         self.assertEqual(busy, [8]*4)
 
+    def test_tp16_all_reduce_adds_fixed_latency_per_ring_round(self):
+        bandwidth_only, _ = Network(hop_ns=0).reduce(PACKAGE_RING, 8192)
+        with_startup, _ = Network().reduce(PACKAGE_RING, 8192)
+        self.assertAlmostEqual((with_startup - bandwidth_only) * 1e9, 30 * 15)
+
     def test_expanded_package_scales_resources_and_routes_pipeline_feedback(self):
         topology = package_topology(36)
         network = Network(hosts=(topology.chiplet(1, 1), topology.chiplet(6, 6)), topology=topology)
@@ -43,7 +48,7 @@ class CascadeTests(unittest.TestCase):
         package = summary["package_parameters"]
         self.assertEqual((package["chiplets"], package["tensor_tflops"], package["hbm_tbps"],
                           package["hbm_gb"], package["decode_power_w"]), (36, 792, 99, 864, 2367))
-        self.assertEqual(summary["prefill"]["power_w"], 2300)
+        self.assertNotIn("prefill", summary)
         self.assertEqual(len(topology.edges), 48)
         self.assertLessEqual(max(map(len, topology.neighbors.values())), 3)
         self.assertEqual(summary["cascade_network"]["hosts"], [(1, 1), (6, 6)])
@@ -64,34 +69,40 @@ class CascadeTests(unittest.TestCase):
 
     def test_multi_package_cascade_routes_pcie_and_charges_power(self):
         workload = Workload(128, 135, 8)
-        summary, _ = simulate(workload, devices=2)
-        slower, _ = simulate(workload, devices=2, cascade_network=Network(pcie_gbps=64))
+        summary, _ = simulate(workload, devices=2, prefill=True)
+        slower, _ = simulate(workload, devices=2, cascade_network=Network(pcie_gbps=64), prefill=True)
         self.assertEqual(summary["prefill"], slower["prefill"])
         self.assertEqual(summary["prefill"]["power_w"], 2300)
         self.assertEqual(summary["decode"]["power_w"], 2104)
         self.assertEqual(summary["memory"]["decode_system_capacity_gb"], 768)
         self.assertEqual(summary["system"]["interconnect"], "pcie")
+        self.assertEqual(summary["system"]["hop_ns"], 1500)
+        self.assertEqual(summary["cascade_network"]["hop_ns"], 15)
         self.assertEqual(summary["system"]["pp_degree"], 2)
         candidate, = summary["parallelism_candidates"]
         self.assertEqual([stage["device"] for stage in candidate["stages"]], [1]*4+[2]*4)
         self.assertEqual(candidate["pcie_bytes"], 8 * (6 * 2880 * 2 + 5 * 4))
         self.assertGreater(slower["decode"]["latency_ms"], summary["decode"]["latency_ms"])
 
-    def test_rubin_tp_shards_kv_and_times_collectives_in_both_phases(self):
+    def test_rubin_tp_shards_kv_and_times_decode_collectives(self):
         workload = Workload(128, 135, 8)
-        one, _ = simulate(workload, accelerator="rubin")
-        two, rows = simulate(workload, accelerator="rubin", devices=2)
-        slower, _ = simulate(workload, accelerator="rubin", devices=2, nvlink_gbps=900)
+        one, _ = simulate(workload, accelerator="rubin", prefill=True)
+        two, rows = simulate(workload, accelerator="rubin", devices=2, prefill=True)
+        slower, _ = simulate(workload, accelerator="rubin", devices=2, nvlink_gbps=900, prefill=True)
         self.assertEqual(two["memory"]["final_kv_cache_gb"], one["memory"]["final_kv_cache_gb"] / 2)
         self.assertEqual(two["memory"]["system_capacity_gb"], 576)
         self.assertEqual(two["system"]["bandwidth_gbps_per_direction"], 1800)
-        for phase in ("prefill", "decode"):
-            self.assertEqual(two[phase]["power_w"], 4600)
-            for row in rows:
-                if row["phase"] == phase and row["operation"].startswith("nvlink_"):
-                    self.assertAlmostEqual(row["nvlink_ms"], row["nvlink_bytes"] / 1.8e9)
-            self.assertGreater(two["system"][f"nvlink_{phase}_ms"], 0)
-            self.assertGreater(slower[phase]["latency_ms"], two[phase]["latency_ms"])
+        self.assertEqual(two["system"]["hop_ns"], 900)
+        self.assertEqual(two["prefill"], one["prefill"])
+        self.assertEqual(two["prefill"], slower["prefill"])
+        self.assertEqual(two["decode"]["power_w"], 4600)
+        for row in rows:
+            if row["operation"].startswith("nvlink_"):
+                self.assertEqual(row["phase"], "decode")
+                rounds = 1 if row["operation"] == "nvlink_token_all_gather" else 2
+                self.assertAlmostEqual(row["nvlink_ms"], row["nvlink_bytes"] / 1.8e9 + rounds * row["calls"] * .0009)
+        self.assertGreater(two["system"]["nvlink_decode_ms"], 0)
+        self.assertGreater(slower["decode"]["latency_ms"], two["decode"]["latency_ms"])
         settings = {"accelerator": "rubin", "model_name": "qwen3-30b-a3b"}
         four, _ = simulate(workload, devices=4, **settings)
         eight, _ = simulate(workload, devices=8, **settings)
@@ -140,6 +151,7 @@ class CascadeTests(unittest.TestCase):
             self.assertEqual(result["cases"]["cascade-16"]["cascade_network"]["d2d_gbps"], 100)
             self.assertEqual(result["cases"]["rubin-fp8"]["precision"]["compute_precision"], "fp8")
             self.assertIsNone(result["comparison"][-1]["decode_latency_ms"])
+            self.assertNotIn("prefill_latency_ms", result["comparison"][0])
             self.assertTrue((output / "cascade-16" / "parallelism_candidates.csv").exists())
             self.assertTrue((output / "rubin-fp8" / "operation_breakdown.csv").exists())
             self.assertEqual(json.loads((output / "comparison.json").read_text()), result)
@@ -194,7 +206,7 @@ class CascadeTests(unittest.TestCase):
     def test_original_precision_accounts_for_dequantization(self):
         work = Workload(1024, 1030, 8)
         bf16, _ = simulate(work, accelerator="cascade")
-        packed, rows = simulate(work, accelerator="cascade", precision="original")
+        packed, rows = simulate(work, accelerator="cascade", precision="original", prefill=True)
         self.assertEqual(len(packed["parallelism_candidates"]), 4)
         self.assertGreater(packed["decode"]["latency_ms"], bf16["decode"]["latency_ms"])
         self.assertTrue(all(stage["weight_dequantization_simd_ms"] == 0
@@ -213,7 +225,7 @@ class CascadeTests(unittest.TestCase):
         ):
             with self.subTest(compute=compute, kv=kv):
                 result, rows = simulate(workload, stored_precision="fp8", compute_precision=compute,
-                                        kv_cache_stored_precision="fp8", kv_cache_compute_precision=kv)
+                                        kv_cache_stored_precision="fp8", kv_cache_compute_precision=kv, prefill=True)
                 self.assertEqual(result["accelerator"], "cascade")
                 self.assertEqual(result["gpu_parameters"]["tensor_tflops"], decode_rate)
                 self.assertEqual(result["gpu_parameters"]["kv_cache_tensor_tflops"], decode_kv_rate)
