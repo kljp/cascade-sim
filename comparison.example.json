@@ -1,0 +1,24 @@
+{
+  "common": {
+    "model": "gpt-oss-120b",
+    "input-seq-len": 1024,
+    "final-seq-len": 12500,
+    "batch-size": 32,
+    "expert-routing": "max-distinct",
+    "precision": "bf16"
+  },
+  "cases": {
+    "cascade-16": {
+      "accelerator": "cascade",
+      "chiplets": 16
+    },
+    "cascade-36": {
+      "accelerator": "cascade",
+      "chiplets": 36,
+      "host-chiplets": ["1,1", "6,6"]
+    },
+    "rubin": {
+      "accelerator": "rubin"
+    }
+  }
+}

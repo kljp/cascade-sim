@@ -61,24 +61,56 @@ class CascadeTests(unittest.TestCase):
             self.assertEqual(schedule_transfer(ready, (link,), 2, {}, calendar), finished)
         self.assertEqual(calendar[link], [(3, 5), (10, 12), (12, 14)])
 
-    def test_comparison_retains_supported_devices_and_rejects_invalid_package_size(self):
+    def test_single_run_rejects_multiple_accelerators_and_inapplicable_options(self):
         command = [sys.executable, "-S", "cascade_sim.py", "--input-seq-len", "128",
                    "--final-seq-len", "134", "--batch-size", "2"]
         with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "comparison"
-            args = ["--accelerator", "cascade", "rubin", "h100", "--compute-precision", "fp4",
-                    "--out-dir", str(output)]
-            result = json.loads(subprocess.check_output(command + args + ["--chiplets", "8"], text=True))
-            self.assertEqual([r["status"] for r in result["comparison"]], ["oom", "ok", "unsupported"])
-            self.assertEqual(result["accelerators"]["cascade"]["package_parameters"]["chiplets"], 8)
-            self.assertTrue((output / "cascade" / "parallelism_candidates.csv").exists())
-            self.assertTrue((output / "rubin" / "operation_breakdown.csv").exists())
+            for args, message in (
+                (["--accelerator", "cascade", "rubin"], "unrecognized arguments"),
+                (["--accelerator", "cascade", "--gpu", "rubin"], "Specify one --accelerator"),
+                (["--accelerator", "rubin", "--chiplets", "16"], "CASCADE-only options"),
+                (["--chiplets", "10"], "positive multiple of 4"),
+            ):
+                invalid = subprocess.run(command + args + ["--runs-dir", directory], capture_output=True, text=True)
+                self.assertEqual(invalid.returncode, 2)
+                self.assertIn(message, invalid.stderr)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_comparison_runs_named_configurations_and_replots_saved_results(self):
+        config = {
+            "common": {"input-seq-len": 128, "final-seq-len": 134, "batch-size": 2,
+                       "d2d-gbps": 100, "precision": "bf16"},
+            "cases": {
+                "cascade-8": {"accelerator": "cascade", "chiplets": 8},
+                "cascade-16": {"accelerator": "cascade"},
+                "rubin-fp8": {"accelerator": "rubin", "precision": None, "compute-precision": "fp8"},
+                "h100-fp4": {"accelerator": "h100", "precision": None, "compute-precision": "fp4"},
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "config.json"
+            source.write_text(json.dumps(config), encoding="utf-8")
+            output = root / "comparison"
+            command = [sys.executable, "compare.py", "--config", str(source), "--out-dir", str(output),
+                       "--output-format", "json"]
+            result = json.loads(subprocess.check_output(command, text=True))
+            self.assertEqual([r["status"] for r in result["comparison"]], ["oom", "ok", "ok", "unsupported"])
+            self.assertEqual([r["configuration"] for r in result["comparison"]], list(config["cases"]))
+            self.assertEqual(result["cases"]["cascade-8"]["package_parameters"]["chiplets"], 8)
+            self.assertEqual(result["cases"]["cascade-16"]["cascade_network"]["d2d_gbps"], 100)
+            self.assertEqual(result["cases"]["rubin-fp8"]["precision"]["compute_precision"], "fp8")
             self.assertIsNone(result["comparison"][-1]["decode_latency_ms"])
+            self.assertTrue((output / "cascade-16" / "parallelism_candidates.csv").exists())
+            self.assertTrue((output / "rubin-fp8" / "operation_breakdown.csv").exists())
             self.assertEqual(json.loads((output / "comparison.json").read_text()), result)
-            invalid = subprocess.run(command + ["--chiplets", "10", "--runs-dir", directory],
-                                     capture_output=True, text=True)
-            self.assertEqual(invalid.returncode, 2)
-            self.assertIn("positive multiple of 4", invalid.stderr)
+            with (output / "comparison.csv").open(newline="", encoding="utf-8") as stream:
+                self.assertEqual([row["configuration"] for row in csv.DictReader(stream)], list(config["cases"]))
+            graph = output / "comparison.svg"
+            self.assertIn("cascade-16", graph.read_text(encoding="utf-8"))
+            graph.unlink()
+            subprocess.check_output([sys.executable, "compare.py", "--replot", str(output)], text=True)
+            self.assertTrue(graph.is_file())
 
     def test_precision_presets_take_priority(self):
         args = dict(stored_precision="fp8", compute_precision="fp8", kv_cache_stored_precision="fp8",

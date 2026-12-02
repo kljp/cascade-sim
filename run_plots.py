@@ -129,10 +129,10 @@ def write_plots(directory, summary, rows, layers):
 
 def write_comparison_plot(directory, rows):
     figure = Figure(figsize=(11, 8), layout="constrained")
-    figure.suptitle("Accelerator comparison")
+    figure.suptitle("Configuration comparison")
     metrics = (("latency_ms", "Latency (ms)"), ("tokens_per_second", "Tokens/s"),
                ("tokens_per_joule", "Tokens/J"))
-    labels = [row["accelerator"].upper() for row in rows]
+    labels = [row.get("configuration") or row["accelerator"] for row in rows]
     for (phase, name, _), axes in zip(COMPARISON_PHASES, figure.subplots(3, 3)):
         for (metric, title), axis in zip(metrics, axes):
             values = [row[f"{phase}_{metric}"] if row["status"] == "ok" else None for row in rows]
@@ -141,6 +141,8 @@ def write_comparison_plot(directory, rows):
                                          for row, value in zip(rows, values)], fontsize=7, padding=3)
             axis.set_title(f"{name} | {title}", fontsize=9)
             axis.tick_params(axis="x", labelsize=8)
+            if len(labels) > 3 or max(map(len, labels)) > 15:
+                axis.tick_params(axis="x", labelrotation=30)
             axis.margins(y=.26)
             axis.grid(axis="y", alpha=.22)
             axis.set_axisbelow(True)

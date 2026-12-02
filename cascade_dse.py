@@ -93,6 +93,7 @@ def main():
     try:
         models = (args.model,) if args.model else tuple(MODEL_PROFILES)
         network = network_from_arguments(args)
+        chiplet_count = len(network.topology.chiplets)
         points = sweep(models, args.precision, args.expert_routing, network=network)
         directory = create_run_directory(started, "cascade-dse", args.runs_dir, args.out_dir)
         try:
@@ -104,8 +105,8 @@ def main():
                 "input_seq_len": INPUT_SEQUENCE_LENGTH,
                 "final_sequence_lengths": FINAL_SEQUENCE_LENGTHS,
                 "batch_sizes": BATCH_SIZES, "modes": MODES,
-                "chiplets": args.chiplets, "network": network.report(),
-                "chiplet": asdict(cascade_profile("bf16", args.chiplets)),
+                "chiplets": chiplet_count, "network": network.report(),
+                "chiplet": asdict(cascade_profile("bf16", chiplet_count)),
                 "selection_metric": "minimum full decode latency among feasible candidates",
                 "results": points,
             }

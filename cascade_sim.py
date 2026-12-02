@@ -13,12 +13,14 @@ from pathlib import Path
 from cascade_backend import Network, evaluate, operation_rows
 from cascade_topology import DEFAULT_CHIPLET_COUNT, package_topology
 from model_profiles import COMPUTE_PRECISIONS, DEFAULT_MODEL, MODEL_PROFILES, STORED_PRECISIONS, Model
-from run_reporting import comparison_rows, create_run_directory, format_comparison, format_report, run_name
+from run_reporting import create_run_directory, format_report, run_name
 
 GB = 10**9
 TERA = 10**12
 MS = 1000
 MAX_CONTEXT = max(profile.max_context for profile in MODEL_PROFILES.values())
+UNSUPPORTED_PRECISION_EXIT = 3
+CASCADE_NETWORK_OPTIONS = ("chiplets", "host-chiplets", "d2d-gbps", "pcie-gbps", "d2d-hop-ns")
 
 
 class UnsupportedPrecisionError(ValueError):
@@ -593,53 +595,28 @@ def chiplet_coordinate(value):
 
 def add_network_arguments(parser):
     network = parser.add_argument_group("CASCADE package and links")
-    network.add_argument("--chiplets", type=int, default=DEFAULT_CHIPLET_COUNT,
+    network.add_argument("--chiplets", type=int,
                          help="Chiplets in one CASCADE package, a multiple of 4 (default: 16)")
-    network.add_argument("--d2d-gbps", type=float, default=128)
-    network.add_argument("--pcie-gbps", type=float, default=128)
-    network.add_argument("--d2d-hop-ns", type=float, default=0)
+    network.add_argument("--d2d-gbps", type=float, help="GB/s per link direction (default: 128)")
+    network.add_argument("--pcie-gbps", type=float, help="Package handoff bandwidth (default: 128 GB/s)")
+    network.add_argument("--d2d-hop-ns", type=float, help="Latency per D2D hop (default: 0 ns)")
     network.add_argument("--host-chiplets", nargs=2, type=chiplet_coordinate,
                          metavar="ROW,COL", help="PCIe ingress chiplets (default: middle of west edge)")
 
 
 def network_from_arguments(args):
-    topology = package_topology(args.chiplets)
+    topology = package_topology(DEFAULT_CHIPLET_COUNT if args.chiplets is None else args.chiplets)
     hosts = tuple(topology.chiplet(*position) for position in args.host_chiplets) if args.host_chiplets else None
-    return Network(args.d2d_gbps, args.pcie_gbps, args.d2d_hop_ns, hosts, topology)
-
-
-def save_run(directory, metadata, results, plotters):
-    compare = len(results) > 1
-    reports = {}
-    for accelerator, (summary, rows) in results.items():
-        target = directory / accelerator if compare else directory
-        summary["run"] = {**metadata, "output_directory": str(target)}
-        serialized = json.dumps(summary, indent=2, allow_nan=False)
-        if rows:
-            layers = write_reports(target, serialized, rows)
-            if plotters:
-                plotters[0](target, summary, rows, layers)
-        else:
-            target.mkdir(parents=True, exist_ok=True)
-            (target / "summary.json").write_text(serialized + "\n", encoding="utf-8")
-        reports[accelerator] = summary
-    if compare:
-        comparison = comparison_rows(reports)
-        report = {"run": metadata, "comparison": comparison, "accelerators": reports}
-        serialized = json.dumps(report, indent=2, allow_nan=False)
-        (directory / "comparison.json").write_text(serialized + "\n", encoding="utf-8")
-        write_csv(directory / "comparison.csv", comparison)
-        if plotters:
-            plotters[1](directory, comparison)
-        return report, serialized
-    return next(iter(reports.values())), serialized
+    overrides = {key: value for key, value in (("d2d_gbps", args.d2d_gbps), ("pcie_gbps", args.pcie_gbps),
+                                                ("hop_ns", args.d2d_hop_ns)) if value is not None}
+    return Network(hosts=hosts, topology=topology, **overrides)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--model", type=str.lower, choices=MODEL_PROFILES, default="gpt-oss-120b")
     parser.add_argument("--accelerator", "--gpu", type=str.lower, choices=("cascade", *GPU_PROFILES),
-                        nargs="+", action="extend", help="One or more independent profiles (default: cascade)")
+                        action="append", help="One accelerator profile (default: cascade)")
     parser.add_argument("--precision", choices=PRECISION_PRESETS,
                         help="Explicit preset takes priority over all individual precision flags (default: BF16)")
     parser.add_argument("--expert-routing", choices=("expected", "max-distinct"), default="expected",
@@ -673,13 +650,20 @@ def main():
     for field in asdict(GPU()):
         hardware.add_argument("--" + field.replace("_", "-"), type=float)
     args = parser.parse_args()
+    accelerators = args.accelerator or [DEFAULT_ACCELERATOR]
+    if len(accelerators) != 1:
+        parser.error("Specify one --accelerator. Use compare.py to evaluate multiple configurations.")
+    accelerator = accelerators[0]
+    if accelerator != "cascade":
+        cascade_options = [f"--{key}" for key in CASCADE_NETWORK_OPTIONS
+                           if getattr(args, key.replace("-", "_")) is not None]
+        if cascade_options:
+            parser.error(f"CASCADE-only options: {', '.join(cascade_options)}")
     started_at = datetime.now(timezone.utc)
     try:
-        plotters = None
         if args.plots:
             try:
-                from run_plots import write_comparison_plot, write_plots
-                plotters = (write_plots, write_comparison_plot)
+                from run_plots import write_plots
             except ModuleNotFoundError as error:
                 if error.name == "matplotlib":
                     raise ValueError(
@@ -690,40 +674,33 @@ def main():
         gpu_overrides = {field: getattr(args, field) for field in asdict(GPU())
                          if getattr(args, field) is not None}
         options = Options(args.prefill_chunk_size, args.prefill_query_tile, args.overlap_prefill_kv_write)
-        accelerators = tuple(dict.fromkeys(args.accelerator or (DEFAULT_ACCELERATOR,)))
-        network = network_from_arguments(args)
-        results = {}
-        for accelerator in accelerators:
-            try:
-                results[accelerator] = simulate(
-                    workload, options=options, model_name=args.model, accelerator=accelerator,
-                    stored_precision=args.stored_precision, compute_precision=args.compute_precision,
-                    kv_cache_stored_precision=args.kv_cache_stored_precision,
-                    kv_cache_compute_precision=args.kv_cache_compute_precision, gpu_overrides=gpu_overrides,
-                    precision=args.precision, expert_routing=args.expert_routing, cascade_network=network)
-            except UnsupportedPrecisionError as error:
-                if len(accelerators) == 1:
-                    raise
-                results[accelerator] = ({"accelerator": accelerator, "model": MODEL_PROFILES[args.model].name,
-                                         "workload": asdict(workload), "status": "unsupported",
-                                         "reason": str(error)}, [])
+        summary, rows = simulate(
+            workload, options=options, model_name=args.model, accelerator=accelerator,
+            stored_precision=args.stored_precision, compute_precision=args.compute_precision,
+            kv_cache_stored_precision=args.kv_cache_stored_precision,
+            kv_cache_compute_precision=args.kv_cache_compute_precision, gpu_overrides=gpu_overrides,
+            precision=args.precision, expert_routing=args.expert_routing, cascade_network=network_from_arguments(args))
         directory = create_run_directory(started_at, args.run_name, args.runs_dir, args.out_dir)
         try:
-            metadata = {
+            summary["run"] = {
                 "id": directory.name,
                 "name": args.run_name,
                 "started_at_utc": started_at.isoformat(timespec="microseconds"),
                 "output_directory": str(directory),
                 "plots": args.plots,
             }
-            summary, summary_json = save_run(directory, metadata, results, plotters)
+            summary_json = json.dumps(summary, indent=2, allow_nan=False)
+            layers = write_reports(directory, summary_json, rows)
+            if args.plots:
+                write_plots(directory, summary, rows, layers)
         except Exception:
             shutil.rmtree(directory)
             raise
+    except UnsupportedPrecisionError as error:
+        parser.exit(UNSUPPORTED_PRECISION_EXIT, f"{error}\n")
     except (ValueError, OSError) as error:
         parser.exit(2, f"{error}\n")
-    formatter = format_comparison if len(results) > 1 else format_report
-    print(formatter(summary) if args.output_format == "text" else summary_json)
+    print(format_report(summary) if args.output_format == "text" else summary_json)
 
 
 if __name__ == "__main__":

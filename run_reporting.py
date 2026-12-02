@@ -45,10 +45,13 @@ COMPARISON_METRICS = ("latency_ms", "tokens_per_second", "tokens_per_joule", "en
 
 def comparison_rows(reports):
     rows = []
-    for accelerator, report in reports.items():
-        row = {"accelerator": accelerator, "status": report["status"],
+    for configuration, report in reports.items():
+        row = {"configuration": configuration, "accelerator": report["accelerator"], "status": report["status"],
                "parallelism": report.get("parallelism"), "chiplets": report.get("package_parameters", {}).get("chiplets"),
                "reason": report.get("reason"), "output_directory": report["run"]["output_directory"]}
+        precision = report.get("precision", {})
+        for field in ("stored_precision", "compute_precision", "kv_cache_stored_precision", "kv_cache_compute_precision"):
+            row[field] = precision.get(field)
         for phase, _, prefix in COMPARISON_PHASES:
             values = report.get(phase, {})
             for metric in COMPARISON_METRICS:
@@ -60,31 +63,32 @@ def comparison_rows(reports):
 
 def format_comparison(report):
     rows = report["comparison"]
-    profiles = report["accelerators"].values()
-    first = next((profile for profile in profiles if "precision" in profile), next(iter(profiles)))
-    workload = first["workload"]
-    lines = [f"{first['model']} | Accelerator comparison",
+    model = next((case["model"] for case in report["cases"].values() if "model" in case),
+                 report["config"]["common"].get("model", "gpt-oss-120b"))
+    workload = report["workload"]
+    width = max(15, max(len(row["configuration"]) for row in rows) + 2)
+    lines = [f"{model} | Configuration comparison",
              f"Run: {report['run']['id']} | Results: {report['run']['output_directory']}",
              f"Prompt: {workload['input_seq_len']:,} | Final length: {workload['final_seq_len']:,} | "
              f"Batch: {workload['batch_size']:,}"]
-    if "precision" in first:
-        p = first["precision"]
-        lines.append(f"Stored / compute: {p['stored_precision']} / {p['compute_precision']} | "
-                     f"KV stored / compute: {p['kv_cache_stored_precision']} / {p['kv_cache_compute_precision']} | "
-                     f"Expert routing: {first['expert_routing']}")
     for phase, label, _ in COMPARISON_PHASES:
         lines.extend(("", label,
-                      f"{'Accelerator':<15}{'Status':<14}{'Latency (ms)':>16}{'Tokens/s':>16}{'Tokens/J':>14}"))
+                      f"{'Configuration':<{width}}{'Status':<14}{'Latency (ms)':>16}{'Tokens/s':>16}{'Tokens/J':>14}"))
         for row in rows:
             values = [display_number(row[f"{phase}_{metric}"]) for metric in COMPARISON_METRICS[:3]]
-            lines.append(f"{row['accelerator']:<15}{row['status'].upper():<14}"
+            lines.append(f"{row['configuration']:<{width}}{row['status'].upper():<14}"
                          f"{values[0]:>16}{values[1]:>16}{values[2]:>14}")
+    lines.append("")
     for row in rows:
+        name = row["configuration"]
         if row["chiplets"]:
             mode = (row["parallelism"] or "none").upper()
-            lines.append(f"CASCADE: {row['chiplets']} chiplets | Selected parallelism: {mode}")
+            lines.append(f"{name}: {row['chiplets']} chiplets | Selected parallelism: {mode}")
+        if row["compute_precision"]:
+            lines.append(f"{name}: Stored / compute: {row['stored_precision']} / {row['compute_precision']} | "
+                         f"KV stored / compute: {row['kv_cache_stored_precision']} / {row['kv_cache_compute_precision']}")
         if row["reason"]:
-            lines.append(f"{row['accelerator']}: {row['reason']}")
+            lines.append(f"{name}: {row['reason']}")
     if any(row["status"] == "oom" for row in rows):
         lines.append("OOM estimates assume sufficient HBM capacity.")
     return "\n".join(lines)

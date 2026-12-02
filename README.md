@@ -114,20 +114,19 @@ Each group keeps its four-chiplet ring. Adjacent groups share one physical link.
 
 Package tensor and SIMD peak rates, HBM capacity and bandwidth, and default decode power scale with chiplet count. D2D bandwidth is specified per link direction and PCIe bandwidth is specified for the package handoff. For expanded layouts the default PCIe ingress is the pair of chiplets nearest the midpoint of the west edge. Use `--host-chiplets` to give two one-indexed coordinates. The summary records the chosen ingress, physical links, package totals, and pipeline hop counts. Use `--decode-power-w` to override the package's total decode power.
 
-### Accelerator comparison
+### Compare configurations
 
-Pass multiple accelerator profiles to compare independent simulations of the same workload and precision settings.
+`cascade_sim.py` accepts one accelerator profile per run. Use `compare.py` to run several configurations of the same workload. The [example config](comparison.example.json) compares 16-chiplet CASCADE, 36-chiplet CASCADE, and Rubin.
 
 ```bash
-python3 cascade_sim.py \
-  --accelerator cascade rubin blackwell \
-  --chiplets 36 \
-  --host-chiplets 1,1 6,6 \
-  --input-seq-len 1024 --final-seq-len 12500 --batch-size 32 \
-  --expert-routing max-distinct --plots --output-format text
+python3 compare.py --config comparison.example.json --out-dir results/package-comparison
 ```
 
-The comparison saves `comparison.json` and `comparison.csv`, plus `comparison.svg` with `--plots`. Each accelerator has its own subdirectory for the summary and breakdowns. OOM estimates are marked in tables. A profile that cannot run the requested compute precision is marked `unsupported` and the other profiles still run. `--chiplets` and the D2D options apply to CASCADE in the comparison.
+Set the model and workload in `common`. Each named entry in `cases` selects one accelerator and can override shared settings such as precision and hardware rates. Use CLI option names without the leading `--`. Use JSON arrays for options with multiple values, such as `host-chiplets`. Use `true` for switches such as `plots`, or `null` to clear an inherited setting. For example, clear a shared `precision` preset before specifying independent weight or KV precision flags in a case. Shared chiplet and link options are passed only to CASCADE cases. Each case has its own output directory named after the case.
+
+The runner reads each case's `summary.json` and writes `comparison.csv`, `comparison.json`, and `comparison.svg` in the comparison directory. The SVG shows prefill, decode, and end-to-end latency, throughput, and energy efficiency. OOM and unsupported precision appear as statuses. Failed configurations are reported individually, and remaining cases still run.
+
+To redraw the comparison using the saved results, run `python3 compare.py --replot results/package-comparison`.
 
 ### Parallelism sweep
 
