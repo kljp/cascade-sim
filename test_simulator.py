@@ -91,13 +91,50 @@ class ModelTests(unittest.TestCase):
             sim.write_reports(Path(output), "{}", rows)
             self.assertEqual(len((Path(output) / "layer_breakdown.csv").read_text().splitlines()), 77)
 
-    def test_capacity_uses_written_tokens_and_rejects_oom(self):
+    def test_capacity_counts_written_tokens_and_reports_oom(self):
         summary, _ = sim.simulate(sim.Workload(8192, 100_000, 8))
         self.assertEqual(summary["memory"]["final_kv_cache_gb"], model.cache_bytes(8, 99_999) / 1e9)
-        with self.assertRaisesRegex(ValueError, "exceeds"):
-            sim.simulate(sim.Workload(8192, 100_000, 128))
+        oom, rows = sim.simulate(sim.Workload(8192, 100_000, 128))
+        self.assertEqual(oom["status"], "oom")
+        self.assertEqual(oom["memory"]["oom_phases"], ["decode"])
+        self.assertGreater(oom["memory"]["shortfall_gb"], 0)
+        self.assertGreater(oom["decode"]["latency_ms"], 0)
+        self.assertTrue(all(row["run_status"] == "oom" for row in rows))
         with self.assertRaisesRegex(ValueError, "input length"):
             sim.Workload(300, 200, 1)
+
+    def test_model_layers_and_default_formats(self):
+        workload = sim.Workload(8, 10, 1)
+        qwen, qwen_rows = sim.simulate(workload, model_name="qwen3-30b-a3b")
+        self.assertEqual(qwen["precision"]["stored_precision"], "bf16")
+        self.assertEqual({row["layer"] for row in qwen_rows if isinstance(row["layer"], int)},
+                         set(range(1, 49)))
+        self.assertTrue(any(row["operation"] == "qk_rms_norm" for row in qwen_rows))
+        glm, glm_rows = sim.simulate(workload, model_name="glm-4.5-air")
+        self.assertEqual(glm["precision"]["stored_precision_by_component"]["attention"], "fp8")
+        self.assertEqual(glm["precision"]["stored_precision_by_component"]["lm_head"], "bf16")
+        ops = {(row["layer"], row["operation"]) for row in glm_rows}
+        self.assertIn((1, "dense_ffn_gate_up_projection"), ops)
+        self.assertNotIn((1, "moe_router_projection"), ops)
+        self.assertIn((2, "shared_expert_down_projection"), ops)
+        self.assertIn((46, "moe_down_projection"), ops)
+        self.assertEqual(glm["memory"]["final_kv_cache_gb"], 9 * 46 * 2 * 8 * 128 * 2 / 1e9)
+
+    def test_storage_changes_hbm_and_compute_selects_device_rate(self):
+        workload = sim.Workload(128, 130, 1)
+        baseline, _ = sim.simulate(workload, accelerator="h100")
+        changed, _ = sim.simulate(workload, accelerator="h100",
+                                  stored_precision="bf16", compute_precision="fp8")
+        self.assertEqual(baseline["status"], "ok")
+        self.assertEqual(changed["status"], "oom")
+        self.assertEqual(changed["gpu_parameters"]["tensor_tflops"], 1979)
+        self.assertEqual(changed["precision"]["stored_precision"], "bf16")
+        self.assertEqual(changed["precision"]["compute_precision"], "fp8")
+        self.assertEqual(changed["memory"]["final_kv_cache_gb"], baseline["memory"]["final_kv_cache_gb"])
+        self.assertGreater(changed["memory"]["resident_weights_gb"],
+                           baseline["memory"]["resident_weights_gb"])
+        with self.assertRaisesRegex(ValueError, "does not support FP4"):
+            sim.simulate(workload, accelerator="h100", compute_precision="fp4")
 
 
 class ReportingTests(unittest.TestCase):
@@ -133,6 +170,25 @@ class ReportingTests(unittest.TestCase):
             self.assertIn("input_seq_len: 128", text_report)
             self.assertIn("Tokens/J", text_report)
             self.assertEqual(len(list(root.iterdir())), 2)
+
+    def test_cli_oom_completes_and_labels_outputs(self):
+        with tempfile.TemporaryDirectory() as output:
+            command = [
+                sys.executable, "-S", str(Path(sim.__file__).resolve()),
+                "--input-seq-len", "128", "--final-seq-len", "130", "--batch-size", "1",
+                "--model", "GLM-4.5-Air", "--accelerator", "h100", "--stored-precision", "bf16",
+                "--compute-precision", "fp8", "--output-format", "text", "--runs-dir", output,
+            ]
+            result = subprocess.check_output(command, text=True)
+            self.assertIn("Status: OOM", result)
+            self.assertIn("compute_precision: fp8", result)
+            run, = Path(output).iterdir()
+            summary = json.loads((run / "summary.json").read_text())
+            self.assertEqual(summary["status"], "oom")
+            for name in ("operation_breakdown.csv", "layer_breakdown.csv"):
+                lines = (run / name).read_text().splitlines()
+                self.assertTrue(lines[0].endswith(",run_status"))
+                self.assertTrue(all(line.endswith(",oom") for line in lines[1:]))
 
 
 if __name__ == "__main__":

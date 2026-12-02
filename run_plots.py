@@ -7,7 +7,8 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 
 PHASE_COLORS = {"prefill": "#2563eb", "decode": "#c16612", "end_to_end": "#087e78"}
-LAYER_COLORS = {"full": "#2563eb", "sliding": "#087e78", "embedding": "#64748b", "output": "#64748b"}
+LAYER_COLORS = {"full": "#2563eb", "full_dense": "#2563eb", "sliding": "#087e78",
+                "embedding": "#64748b", "output": "#64748b"}
 
 
 def bar_label(value):
@@ -116,4 +117,6 @@ def write_plots(directory, summary, rows, layers):
     }
     with rc_context({"svg.fonttype": "none"}):
         for filename, figure in charts.items():
+            if summary["status"] == "oom":
+                figure.suptitle(f"{figure.get_suptitle()}\nOOM — estimates assume sufficient HBM")
             figure.savefig(directory / filename)

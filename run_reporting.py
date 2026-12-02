@@ -46,9 +46,22 @@ def format_report(summary):
         f"Started (UTC): {run['started_at_utc']}",
         f"Output directory: {run['output_directory']}",
         f"SVG plots: {'yes' if run['plots'] else 'no'}",
+        f"Status: {summary['status'].upper()}",
     ]
     if run["name"]:
         lines.insert(2, f"Name: {run['name']}")
+
+    precision = summary["precision"]
+    lines.extend((
+        "",
+        "Precision",
+        f"  stored_precision: {precision['stored_precision']}",
+        f"  compute_precision: {precision['compute_precision']}",
+        f"  activation_precision: {precision['activation_precision']}",
+        f"  kv_cache_precision: {precision['kv_cache_precision']}",
+    ))
+    for component, storage in precision["stored_precision_by_component"].items():
+        lines.append(f"  {component}: {storage}")
 
     for section, heading in (
         ("workload", "Workload"),
@@ -84,4 +97,8 @@ def format_report(summary):
         f"Peak HBM (GB): {display_number(summary['memory']['peak_estimate_gb'])}"
         f" / {summary['memory']['capacity_gb']:g}",
     ))
+    if summary["status"] == "oom":
+        phases = ", ".join(summary["memory"]["oom_phases"])
+        lines.append(f"OOM in {phases}. HBM shortfall (GB): {display_number(summary['memory']['shortfall_gb'])}")
+        lines.append("Reported performance assumes sufficient HBM capacity.")
     return "\n".join(lines)

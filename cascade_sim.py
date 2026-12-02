@@ -10,12 +10,13 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-import gpt_oss as model
+from model_profiles import COMPUTE_PRECISIONS, DEFAULT_MODEL, MODEL_PROFILES, STORED_PRECISIONS, Model
 from run_reporting import create_run_directory, format_report, run_name
 
 GB = 10**9
 TERA = 10**12
 MS = 1000
+MAX_CONTEXT = max(profile.max_context for profile in MODEL_PROFILES.values())
 
 
 @dataclass(frozen=True)
@@ -25,8 +26,8 @@ class Workload:
     batch_size: int
 
     def __post_init__(self):
-        if not 1 <= self.input_seq_len <= self.final_seq_len <= model.MAX_CONTEXT:
-            raise ValueError(f"Require 1 <= input length <= final length <= {model.MAX_CONTEXT}")
+        if not 1 <= self.input_seq_len <= self.final_seq_len <= MAX_CONTEXT:
+            raise ValueError(f"Require 1 <= input length <= final length <= {MAX_CONTEXT}")
         if self.batch_size < 1:
             raise ValueError("Batch size must be positive")
 
@@ -67,6 +68,34 @@ class GPU:
         vector = work.vector_ops / (self.vector_tops * self.vector_efficiency * TERA)
         memory = work.hbm_bytes / (self.hbm_tbps * self.hbm_efficiency * TERA)
         return Cost(tensor, vector, memory)
+
+
+@dataclass(frozen=True)
+class GPUProfile:
+    name: str
+    bf16_tflops: float
+    fp8_tflops: float
+    fp4_tflops: float | None
+    vector_tops: float
+    hbm_tbps: float
+    hbm_gb: float
+    power_w: float
+
+    def configure(self, precision):
+        rates = {"bf16": self.bf16_tflops, "fp16": self.bf16_tflops,
+                 "fp8": self.fp8_tflops, "fp4": self.fp4_tflops}
+        rate = rates[precision]
+        if rate is None:
+            raise ValueError(f"{self.name} does not support {precision.upper()} compute")
+        return GPU(rate, self.vector_tops, self.hbm_tbps, self.hbm_gb, self.power_w, self.power_w)
+
+
+GPU_PROFILES = {
+    "rubin": GPUProfile("Rubin / CASCADE research baseline with CLI overrides",
+                        4000, 17_500, 35_000, 130, 22, 288, 2300),
+    "blackwell": GPUProfile("Blackwell B200 SXM", 2250, 4500, 9000, 75, 8, 180, 1000),
+    "h100": GPUProfile("H100 SXM 80 GB", 989.5, 1979, None, 67, 3.35, 80, 700),
+}
 
 
 @dataclass(frozen=True)
@@ -160,7 +189,7 @@ def prefill_chunks(workload, options):
         yield past, min(past + options.prefill_chunk_size, workload.input_seq_len)
 
 
-def capacity(workload, gpu, options):
+def capacity(workload, gpu, options, model=DEFAULT_MODEL):
     batch = workload.batch_size
     weights = model.weight_bytes()
     reserve = gpu.reserve_gb * GB
@@ -171,35 +200,36 @@ def capacity(workload, gpu, options):
     context = workload.input_seq_len + workload.decode_steps
     final_kv = model.cache_bytes(batch, context)
     decode_peak = final_kv + model.workspace_bytes(batch, batch) if workload.decode_steps else None
-    total = weights + reserve + max(prefill_peak, decode_peak or 0)
-    if total > gpu.hbm_gb * GB:
-        raise ValueError(
-            f"Estimated HBM requirement {total / GB:.2f} GB exceeds {gpu.hbm_gb:g} GB. "
-            "Reduce batch or context. A smaller prefill chunk also reduces prefill workspace."
-        )
+    prefill_peak += weights + reserve
+    if decode_peak is not None:
+        decode_peak += weights + reserve
+    total = max(prefill_peak, decode_peak or 0)
+    capacity_bytes = gpu.hbm_gb * GB
+    oom_phases = [phase for phase, peak in (("prefill", prefill_peak), ("decode", decode_peak))
+                  if peak is not None and peak > capacity_bytes]
     return {
         "capacity_gb": gpu.hbm_gb,
         "resident_weights_gb": weights / GB,
         "prefill_end_kv_cache_gb": model.cache_bytes(batch, workload.input_seq_len) / GB,
         "final_kv_cache_gb": final_kv / GB,
-        "prefill_peak_estimate_gb": (weights + reserve + prefill_peak) / GB,
-        "decode_peak_estimate_gb": (weights + reserve + decode_peak) / GB
-        if decode_peak is not None else None,
+        "prefill_peak_estimate_gb": prefill_peak / GB,
+        "decode_peak_estimate_gb": decode_peak / GB if decode_peak is not None else None,
         "peak_estimate_gb": total / GB,
         "reserve_gb": gpu.reserve_gb,
+        "oom_phases": oom_phases,
+        "shortfall_gb": max(0, total - capacity_bytes) / GB,
     }
 
 
-def simulate_prefill(workload, gpu, options):
+def simulate_prefill(workload, gpu, options, model=DEFAULT_MODEL):
     table = {}
     batch = workload.batch_size
     for past, end in prefill_chunks(workload, options):
         rows = batch * (end - past)
         record(table, "embedding", [model.embedding(rows)], gpu)
         before = model.before_attention(rows)
-        after = model.after_attention(rows)
-        for kind in ("sliding", "full"):
-            stored = min(end - past, model.WINDOW) if kind == "sliding" else end - past
+        for kind in dict.fromkeys(model.spec.layers):
+            stored = min(end - past, model.spec.window) if kind == "sliding" else end - past
             write = model.kv_cache_write(batch * stored)
             attention = model.prefill_attention(batch, past, end, kind, options.prefill_query_tile)
 
@@ -217,16 +247,16 @@ def simulate_prefill(workload, gpu, options):
                 tally = table.setdefault((kind, write.operation), Totals())
                 tally.add(write, write_cost, gpu, saved_s=min(saved, write_cost.roofline_s))
                 record(table, kind, [attention], gpu)
-            record(table, kind, after, gpu)
+            record(table, kind, model.after_attention(rows, kind), gpu)
     if workload.generated_per_request:
         record(table, "output", model.output_head(batch), gpu)
     return table
 
 
-def decode_attention(batch, first_context, steps, kind, gpu):
-    first_slots = min(first_context, model.WINDOW) if kind == "sliding" else first_context
+def decode_attention(batch, first_context, steps, kind, gpu, model=DEFAULT_MODEL):
+    first_slots = min(first_context, model.spec.window) if kind == "sliding" else first_context
     last_context = first_context + steps - 1
-    last_slots = min(last_context, model.WINDOW) if kind == "sliding" else last_context
+    last_slots = min(last_context, model.spec.window) if kind == "sliding" else last_context
     changing_steps = last_slots - first_slots + 1
     slot_sum = (first_slots + last_slots) * changing_steps // 2
     slot_sum += (steps - changing_steps) * last_slots
@@ -258,7 +288,7 @@ def decode_attention(batch, first_context, steps, kind, gpu):
     return tally, start.roofline_s, max(end_compute, end_hbm)
 
 
-def simulate_decode(workload, gpu):
+def simulate_decode(workload, gpu, model=DEFAULT_MODEL):
     table = {}
     batch, steps = workload.batch_size, workload.decode_steps
     if not steps:
@@ -266,36 +296,35 @@ def simulate_decode(workload, gpu):
     record(table, "embedding", [model.embedding(batch)], gpu, steps)
     before = model.before_attention(batch)
     write = model.kv_cache_write(batch)
-    after = model.after_attention(batch)
     first_attention_s = last_attention_s = 0
-    for kind in ("sliding", "full"):
+    for kind in dict.fromkeys(model.spec.layers):
         record(table, kind, before, gpu, steps)
-        if kind == "full":
+        if kind != "sliding":
             record(table, kind, [write], gpu, steps)
-        attn, first_s, last_s = decode_attention(batch, workload.input_seq_len + 1, steps, kind, gpu)
+        attn, first_s, last_s = decode_attention(batch, workload.input_seq_len + 1, steps, kind, gpu, model)
         table[kind, "gqa_attention"] = attn
         if kind == "sliding":
             record(table, kind, [write], gpu, steps)
-        record(table, kind, after, gpu, steps)
-        count = model.LAYERS.count(kind)
+        record(table, kind, model.after_attention(batch, kind), gpu, steps)
+        count = model.spec.layers.count(kind)
         first_attention_s += count * first_s
         last_attention_s += count * last_s
     record(table, "output", model.output_head(batch), gpu, steps)
 
     constant_ms = math.fsum(
         (tally.launch_ms if operation == "gqa_attention" else tally.latency_ms)
-        * (model.LAYERS.count(kind) if kind in model.LAYERS else 1)
+        * (model.spec.layers.count(kind) or 1)
         for (kind, operation), tally in table.items()
     ) / steps
     return table, constant_ms + first_attention_s * MS, constant_ms + last_attention_s * MS
 
 
-def breakdown(phase, table):
+def breakdown(phase, table, model=DEFAULT_MODEL):
     by_group = {}
     for (group, operation), tally in table.items():
         by_group.setdefault(group, []).append((operation, tally))
     layers = [("embedding", "embedding")]
-    layers += [(index, kind) for index, kind in enumerate(model.LAYERS, start=1)]
+    layers += list(enumerate(model.spec.layers, start=1))
     layers.append(("output_head", "output"))
     return [
         {"phase": phase, "layer": layer, "layer_type": kind, "operation": operation, **tally.row()}
@@ -317,11 +346,21 @@ def phase_metrics(tokens, latency_ms, watts):
     }
 
 
-def simulate(workload, gpu=GPU(), options=Options()):
-    memory = capacity(workload, gpu, options)
-    prefill = breakdown("prefill", simulate_prefill(workload, gpu, options))
-    decode_table, first_ms, last_ms = simulate_decode(workload, gpu)
-    decode = breakdown("decode", decode_table)
+def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b",
+             accelerator="rubin", stored_precision=None, compute_precision=None, gpu_overrides=None):
+    model = Model(MODEL_PROFILES[model_name], stored_precision, compute_precision)
+    if workload.final_seq_len > model.spec.max_context:
+        raise ValueError(f"{model.spec.name} supports up to {model.spec.max_context:,} context tokens")
+    profile = GPU_PROFILES[accelerator]
+    preset = profile.configure(model.compute_precision)
+    gpu = preset if gpu is None else gpu
+    if gpu_overrides:
+        gpu = replace(gpu, **gpu_overrides)
+    memory = capacity(workload, gpu, options, model)
+    status = "oom" if memory["oom_phases"] else "ok"
+    prefill = breakdown("prefill", simulate_prefill(workload, gpu, options, model), model)
+    decode_table, first_ms, last_ms = simulate_decode(workload, gpu, model)
+    decode = breakdown("decode", decode_table, model)
     prefill_ms = math.fsum(row["latency_ms"] for row in prefill)
     decode_ms = math.fsum(row["latency_ms"] for row in decode)
     steps = workload.decode_steps
@@ -331,9 +370,15 @@ def simulate(workload, gpu=GPU(), options=Options()):
     decode_metrics = phase_metrics(batch * steps, decode_ms, gpu.decode_power_w)
     total_s = (prefill_ms + decode_ms) / MS
     total_j = prefill_metrics["energy_j"] + decode_metrics["energy_j"]
+    rows = prefill + decode
+    for row in rows:
+        row["run_status"] = status
     return {
-        "model": "GPT-OSS-120B",
-        "gpu_profile": "Rubin / CASCADE research baseline with CLI overrides",
+        "model": model.spec.name,
+        "accelerator": accelerator,
+        "gpu_profile": profile.name,
+        "status": status,
+        "precision": model.precision_report(),
         "workload": asdict(workload),
         "gpu_parameters": asdict(gpu),
         "model_options": asdict(options),
@@ -359,7 +404,7 @@ def simulate(workload, gpu=GPU(), options=Options()):
             "generated_tokens_per_second": generated / total_s,
             "generated_tokens_per_joule": generated / total_j,
         },
-    }, prefill + decode
+    }, rows
 
 
 def write_csv(path, rows):
@@ -383,13 +428,15 @@ def layer_breakdown(rows):
     for row in rows:
         key = (row["phase"], row["layer"], row["layer_type"])
         layers.setdefault(key, []).append(row)
-    fields = tuple(name for name in rows[0] if name not in ("phase", "layer", "layer_type", "operation"))
+    fields = tuple(name for name in rows[0]
+                   if name not in ("phase", "layer", "layer_type", "operation", "run_status"))
     return [
         {
             "phase": phase,
             "layer": layer,
             "layer_type": kind,
             **{field: math.fsum(row[field] for row in group) for field in fields},
+            "run_status": group[0].get("run_status", "ok"),
         }
         for (phase, layer, kind), group in layers.items()
     ]
@@ -397,6 +444,12 @@ def layer_breakdown(rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=str.lower, choices=MODEL_PROFILES, default="gpt-oss-120b")
+    parser.add_argument("--accelerator", "--gpu", type=str.lower, choices=GPU_PROFILES, default="rubin")
+    parser.add_argument("--stored-precision", type=str.lower, choices=STORED_PRECISIONS,
+                        help="Override the model's matrix weight storage")
+    parser.add_argument("--compute-precision", type=str.lower, choices=COMPUTE_PRECISIONS,
+                        help="Override tensor compute precision (default: bf16)")
     parser.add_argument("--input-seq-len", required=True, type=int, help="Prompt tokens per request")
     parser.add_argument("--final-seq-len", required=True, type=int, help="Prompt plus generated tokens")
     parser.add_argument("--batch-size", required=True, type=int, help="Same-length requests in one batch")
@@ -413,10 +466,9 @@ def main():
     settings.add_argument("--prefill-chunk-size", type=int, default=Options.prefill_chunk_size)
     settings.add_argument("--prefill-query-tile", type=int, default=Options.prefill_query_tile)
     settings.add_argument("--overlap-prefill-kv-write", action="store_true")
-    hardware = parser.add_argument_group("Rubin profile overrides")
-    for field, default in asdict(GPU()).items():
-        hardware.add_argument("--" + field.replace("_", "-"), type=float, default=default,
-                              help=f"default: {default}")
+    hardware = parser.add_argument_group("accelerator profile overrides")
+    for field in asdict(GPU()):
+        hardware.add_argument("--" + field.replace("_", "-"), type=float)
     args = parser.parse_args()
     started_at = datetime.now(timezone.utc)
     try:
@@ -430,9 +482,12 @@ def main():
                     ) from error
                 raise
         workload = Workload(args.input_seq_len, args.final_seq_len, args.batch_size)
-        gpu = GPU(**{field: getattr(args, field) for field in asdict(GPU())})
+        gpu_overrides = {field: getattr(args, field) for field in asdict(GPU())
+                         if getattr(args, field) is not None}
         options = Options(args.prefill_chunk_size, args.prefill_query_tile, args.overlap_prefill_kv_write)
-        summary, rows = simulate(workload, gpu, options)
+        summary, rows = simulate(workload, options=options, model_name=args.model,
+                                 accelerator=args.accelerator, stored_precision=args.stored_precision,
+                                 compute_precision=args.compute_precision, gpu_overrides=gpu_overrides)
         directory = create_run_directory(started_at, args.run_name, args.runs_dir, args.out_dir)
         try:
             summary["run"] = {
