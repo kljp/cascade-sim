@@ -14,7 +14,7 @@ python3 -m pip install -r requirements.txt
 
 ## Quick start
 
-Run CASCADE with the GPT-OSS-120B, batch 32, final-length 25,000 point from the Figure 12 sweep. The input is 1,024 tokens, and the run uses BF16 and maximum-distinct expert routing.
+Run CASCADE with GPT-OSS-120B, batch 32, 1,024 prompt tokens, and a final length of 25,000 tokens. The run uses BF16 and the expected number of active experts.
 
 ```bash
 python3 cascade_sim.py \
@@ -23,7 +23,7 @@ python3 cascade_sim.py \
   --input-seq-len 1024 \
   --final-seq-len 25000 \
   --batch-size 32 \
-  --expert-routing max-distinct \
+  --expert-routing expected \
   --run-name cascade-b32 \
   --plots \
   --output-format text
@@ -61,7 +61,9 @@ Sources: [CASCADE paper, Table 2](https://arxiv.org/html/2611.40808v1) · [NVIDI
 - `--kv-cache-stored-precision bf16|fp16|fp8|mxfp4` controls persistent K/V capacity and HBM traffic independently of weight storage. It defaults to BF16. FP8 includes one FP32 scale per head vector, and MXFP4 includes one byte per 32 values.
 - `--kv-cache-compute-precision bf16|fp16|fp8|fp4` controls the QK and AV matmuls and defaults to the resolved `--compute-precision`. Precision conversions are estimated as vector work. Staged K/V and other activation buffers remain in BF16. In prefill and sliding-window decode, attention can read newly projected K/V from staging while reading older entries in the cache format.
 
-CASCADE supports BF16 tensor compute. Its other weight and KV storage formats incur SIMD conversion costs. Use `--expert-routing max-distinct` for the paper's synthetic routing or `expected` for the uniform expected distinct count.
+CASCADE supports BF16 tensor compute. Its other weight and KV storage formats incur SIMD conversion costs.
+
+The simulator defaults to `--expert-routing expected`. It assumes each token independently chooses `K` distinct experts uniformly from `E` routed experts. For `N` tokens processed together, the expected number of distinct experts is `E * (1 - (1 - K/E)^N)`. In pipeline modes, the simulator uses the token count of each micro-batch. The expected count determines expert weight reads and dequantization work. The number of expert assignments remains `K * N`. Use `--expert-routing max-distinct` to assume the maximum possible number of distinct experts, `min(E, K * N)`.
 
 Use `--help` to list hardware overrides and model options. Useful options include:
 
@@ -111,7 +113,7 @@ To sweep Figure 12's three models, six batch sizes (1, 2, 4, 8, 16, 32), and fou
 python3 cascade_dse.py
 ```
 
-The sweep defaults to BF16, maximum-distinct expert routing, and 1,024 prompt tokens. It prints all 72 selections and saves `dse_summary.json`, `dse_results.csv` (288 candidate rows), and `parallelism_dse.svg`. The chart plots average decode TPS over the full generation interval and leaves OOM candidates as gaps. The data also includes last-step TPS. Use `--precision original` for the model's original storage formats. [CASCADE paper, Figure 12 and Section 6](https://arxiv.org/html/2611.40808v1)
+The sweep defaults to BF16, maximum-distinct expert routing, and 1,024 prompt tokens. It prints all 72 selections and saves `dse_summary.json`, `dse_results.csv` (288 candidate rows), and `parallelism_dse.svg`. The chart plots average decode TPS over the full generation interval and leaves OOM candidates as gaps. The data also includes last-step TPS. Pass `--expert-routing expected` to run the same sweep with the probabilistic model. Use `--precision original` for the model's original storage formats. [CASCADE paper, Figure 12 and Section 6](https://arxiv.org/html/2611.40808v1)
 
 ## Estimation method
 

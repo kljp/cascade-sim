@@ -577,7 +577,8 @@ def main():
     parser.add_argument("--accelerator", "--gpu", type=str.lower, choices=(*GPU_PROFILES, "cascade"), default="rubin")
     parser.add_argument("--precision", choices=PRECISION_PRESETS,
                         help="Explicit preset takes priority over all individual precision flags (default: BF16)")
-    parser.add_argument("--expert-routing", choices=("expected", "max-distinct"), default="expected")
+    parser.add_argument("--expert-routing", choices=("expected", "max-distinct"), default="expected",
+                        help="Distinct experts per token group (default: expected under uniform routing)")
     parser.add_argument("--stored-precision", type=str.lower, choices=STORED_PRECISIONS,
                         help="Override the model's matrix weight storage")
     parser.add_argument("--compute-precision", type=str.lower, choices=COMPUTE_PRECISIONS,
