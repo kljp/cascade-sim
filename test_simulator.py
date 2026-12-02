@@ -237,6 +237,7 @@ class ReportingTests(unittest.TestCase):
                              {"summary.json", "operation_breakdown.csv", "layer_breakdown.csv"})
             text_report = subprocess.check_output(command + ["--output-format", "text"], text=True)
             self.assertIn("input_seq_len: 128", text_report)
+            self.assertIn("Expert routing: expected", text_report)
             self.assertIn("Tokens/J", text_report)
             self.assertEqual(len(list(root.iterdir())), 2)
 

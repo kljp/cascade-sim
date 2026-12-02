@@ -8,6 +8,8 @@ INT32 = 4
 STORED_PRECISIONS = ("bf16", "fp16", "fp8", "mxfp4")
 COMPUTE_PRECISIONS = ("bf16", "fp16", "fp8", "fp4")
 PRECISION_BITS = {"bf16": 16, "fp16": 16, "fp8": 8, "fp4": 4, "mxfp4": 4}
+EXPERT_ROUTING_MODES = ("expected", "max-distinct")
+DEFAULT_EXPERT_ROUTING = "expected"
 
 
 @dataclass(frozen=True)
@@ -96,10 +98,10 @@ class Model:
     compute_precision: str | None = None
     kv_cache_stored_precision: str = "bf16"
     kv_cache_compute_precision: str | None = None
-    expert_routing: str = "expected"
+    expert_routing: str = DEFAULT_EXPERT_ROUTING
 
     def __post_init__(self):
-        if self.expert_routing not in ("expected", "max-distinct"):
+        if self.expert_routing not in EXPERT_ROUTING_MODES:
             raise ValueError(f"Unsupported expert routing: {self.expert_routing}")
         if self.stored_precision is not None and self.stored_precision not in STORED_PRECISIONS:
             raise ValueError(f"Unsupported stored precision: {self.stored_precision}")

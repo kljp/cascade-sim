@@ -10,7 +10,7 @@ from pathlib import Path
 from cascade_backend import MODES, Network, evaluate
 from cascade_sim import (PRECISION_PRESETS, Workload, add_network_arguments, cascade_profile,
                          network_from_arguments, resolve_model, write_csv)
-from model_profiles import MODEL_PROFILES
+from model_profiles import DEFAULT_EXPERT_ROUTING, EXPERT_ROUTING_MODES, MODEL_PROFILES
 from run_reporting import create_run_directory, display_number
 
 BATCH_SIZES = (1, 2, 4, 8, 16, 32)
@@ -18,7 +18,7 @@ FINAL_SEQUENCE_LENGTHS = (12_500, 25_000, 50_000, 100_000)
 INPUT_SEQUENCE_LENGTH = 1024
 
 
-def sweep(models, precision, expert_routing, *, batch_sizes=BATCH_SIZES,
+def sweep(models, precision, expert_routing=DEFAULT_EXPERT_ROUTING, *, batch_sizes=BATCH_SIZES,
           final_lengths=FINAL_SEQUENCE_LENGTHS, network=Network()):
     results = []
     chiplet_count = len(network.topology.chiplets)
@@ -75,8 +75,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=MODEL_PROFILES, help="Run one model (default: all three)")
     parser.add_argument("--precision", choices=PRECISION_PRESETS, default="bf16")
-    parser.add_argument("--expert-routing", choices=("max-distinct", "expected"), default="max-distinct",
-                        help="Distinct experts per token group (default: max-distinct)")
+    parser.add_argument("--expert-routing", choices=EXPERT_ROUTING_MODES, default=DEFAULT_EXPERT_ROUTING,
+                        help="Distinct experts per token group (default: %(default)s under uniform routing)")
     location = parser.add_mutually_exclusive_group()
     location.add_argument("--runs-dir", type=Path, default=Path("results"))
     location.add_argument("--out-dir", type=Path)

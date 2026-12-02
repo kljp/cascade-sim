@@ -149,6 +149,8 @@ class CascadeTests(unittest.TestCase):
             self.assertEqual([r["configuration"] for r in result["comparison"]], list(config["cases"]))
             self.assertEqual(result["cases"]["cascade-8"]["package_parameters"]["chiplets"], 8)
             self.assertEqual(result["cases"]["cascade-16"]["cascade_network"]["d2d_gbps"], 100)
+            self.assertTrue(all(summary["expert_routing"] == "expected" for summary in result["cases"].values()
+                                if summary["status"] in ("ok", "oom")))
             self.assertEqual(result["cases"]["rubin-fp8"]["precision"]["compute_precision"], "fp8")
             self.assertIsNone(result["comparison"][-1]["decode_latency_ms"])
             self.assertNotIn("prefill_latency_ms", result["comparison"][0])
@@ -189,11 +191,11 @@ class CascadeTests(unittest.TestCase):
                                  model.cache_bytes(8, 131) * (factor if mode == "tp" else 1))
 
     def test_dse_only_selects_fastest_feasible_candidate(self):
-        points = sweep(("glm-4.5-air",), "bf16", "max-distinct",
-                       batch_sizes=(1, 32), final_lengths=(12_500, 100_000))
+        points = sweep(("glm-4.5-air",), "bf16", batch_sizes=(1, 32), final_lengths=(12_500, 100_000))
         rows = list(candidate_rows(points))
         self.assertEqual(len(rows), 16)
         for point in points:
+            self.assertEqual(point["expert_routing"], "expected")
             feasible = [c for c in point["candidates"] if c["status"] == "ok"]
             self.assertEqual(set(c["parallelism"] for c in point["candidates"]), set(MODES))
             if feasible:

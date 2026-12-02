@@ -14,7 +14,7 @@ python3 -m pip install -r requirements.txt
 
 ## Quick start
 
-Run the default accelerator, CASCADE, with GPT-OSS-120B, batch 32, 1,024 prompt tokens, and a final length of 25,000 tokens. The example uses BF16 and maximum-distinct expert routing and reports decode only.
+Run the default accelerator, CASCADE, with GPT-OSS-120B, batch 32, 1,024 prompt tokens, and a final length of 25,000 tokens. The example reports decode only and explicitly selects maximum-distinct expert routing. Omit `--expert-routing max-distinct` to use the default probabilistic model.
 
 ```bash
 python3 cascade_sim.py \
@@ -64,7 +64,7 @@ Sources: [CASCADE paper, Table 2](https://arxiv.org/html/2611.40808v1) · [NVIDI
 
 The CASCADE profile uses 22, 44, and 88 TFLOPS per chiplet for BF16, FP8, and FP4, respectively. The FP8 and FP4 rates are simulator assumptions scaled from the paper's BF16 rate. Projection and KV attention rates are selected independently on both Rubin prefill and CASCADE decode. Precision conversions use the SIMD engine when required. Activation buffers and D2D payloads use BF16.
 
-The simulator defaults to `--expert-routing expected`. It assumes each token independently chooses `K` distinct experts uniformly from `E` routed experts. For `N` tokens processed together, the expected number of distinct experts is `E * (1 - (1 - K/E)^N)`. In pipeline modes, the simulator uses the token count of each micro-batch. The expected count determines expert weight reads and dequantization work. The number of expert assignments remains `K * N`. Use `--expert-routing max-distinct` to assume the maximum possible number of distinct experts, `min(E, K * N)`.
+Single runs, comparisons without a routing override, and parallelism sweeps default to `--expert-routing expected`. The model assumes each token independently chooses `K` distinct experts uniformly from `E` routed experts. For `N` tokens processed together, the expected number of distinct experts is `E * (1 - (1 - K/E)^N)`. In pipeline modes, the simulator uses the token count of each micro-batch. The expected count determines expert weight reads and dequantization work. The number of expert assignments remains `K * N`. Use `--expert-routing max-distinct` to assume the maximum possible number of distinct experts, `min(E, K * N)`.
 
 Use `--help` to list hardware overrides and model options. Useful options include:
 
@@ -138,7 +138,7 @@ Run a design space exploration across three models, six batch sizes (1, 2, 4, 8,
 python3 cascade_dse.py --chiplets 16
 ```
 
-The sweep defaults to BF16, maximum-distinct expert routing, and 1,024 prompt tokens. It evaluates four parallelism modes per workload and reports the fastest feasible mode. It prints all 72 results and saves `dse_summary.json`, `dse_results.csv` (288 candidate rows), and `parallelism_dse.svg`. The chart uses average TPS over the full decode interval and shows OOM candidates as gaps. The raw data also includes last-step TPS. Pass `--expert-routing expected` to use probabilistic routing or `--precision original` to use the models' original storage formats.
+The sweep defaults to BF16, probabilistic expert routing, and 1,024 prompt tokens. It evaluates four parallelism modes per workload and reports the fastest feasible mode. It prints all 72 results and saves `dse_summary.json`, `dse_results.csv` (288 candidate rows), and `parallelism_dse.svg`. The chart uses average TPS over the full decode interval and shows OOM candidates as gaps. The raw data also includes last-step TPS. Pass `--expert-routing max-distinct` to use maximum-distinct routing or `--precision original` to use the models' original storage formats.
 
 ## Multi-device systems
 

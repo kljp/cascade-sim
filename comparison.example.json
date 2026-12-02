@@ -4,7 +4,6 @@
     "input-seq-len": 1024,
     "final-seq-len": 12500,
     "batch-size": 32,
-    "expert-routing": "max-distinct",
     "precision": "bf16"
   },
   "cases": {

@@ -116,6 +116,7 @@ def format_report(summary):
         f"Output directory: {run['output_directory']}",
         f"SVG plots: {'yes' if run['plots'] else 'no'}",
         f"Status: {summary['status'].upper()}",
+        f"Expert routing: {summary['expert_routing']}",
     ]
     if run["name"]:
         lines.insert(2, f"Name: {run['name']}")

@@ -12,7 +12,8 @@ from pathlib import Path
 
 from cascade_backend import DEFAULT_D2D_HOP_NS, DEFAULT_PCIE_HOP_NS, Network, evaluate, operation_rows
 from cascade_topology import DEFAULT_CHIPLET_COUNT, package_topology
-from model_profiles import COMPUTE_PRECISIONS, DEFAULT_MODEL, MODEL_PROFILES, STORED_PRECISIONS, Model
+from model_profiles import (COMPUTE_PRECISIONS, DEFAULT_EXPERT_ROUTING, DEFAULT_MODEL, EXPERT_ROUTING_MODES,
+                            MODEL_PROFILES, STORED_PRECISIONS, Model)
 from rubin_backend import DEFAULT_NVLINK_GBPS, DEFAULT_NVLINK_HOP_NS, RubinTP, UnsupportedPartitionError
 from run_reporting import create_run_directory, format_report, run_name
 
@@ -429,7 +430,7 @@ def cascade_profile(precision, chiplet_count):
 
 def resolve_model(model_name, precision=None, stored_precision=None, compute_precision=None,
                   kv_cache_stored_precision=None, kv_cache_compute_precision=None,
-                  expert_routing="expected"):
+                  expert_routing=DEFAULT_EXPERT_ROUTING):
     if precision is not None and precision not in PRECISION_PRESETS:
         raise ValueError(f"Unsupported precision preset: {precision}")
     if precision is not None:
@@ -469,7 +470,7 @@ def gpu_kv_handoff(workload, rank_model, gpu, devices, network):
 def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b",
              accelerator=DEFAULT_ACCELERATOR, stored_precision=None, compute_precision=None,
              kv_cache_stored_precision=None, kv_cache_compute_precision=None, gpu_overrides=None,
-             precision=None, expert_routing="expected", cascade_network=Network(), devices=1,
+             precision=None, expert_routing=DEFAULT_EXPERT_ROUTING, cascade_network=Network(), devices=1,
              nvlink_gbps=DEFAULT_NVLINK_GBPS, nvlink_hop_ns=DEFAULT_NVLINK_HOP_NS, prefill=False):
     if type(devices) is not int or devices < 1:
         raise ValueError("Device count must be a positive integer")
@@ -726,8 +727,8 @@ def main():
                         help="Include prefill on a dedicated Rubin GPU and KV handoff (default: off)")
     parser.add_argument("--precision", choices=PRECISION_PRESETS,
                         help="Explicit preset takes priority over all individual precision flags (default: BF16)")
-    parser.add_argument("--expert-routing", choices=("expected", "max-distinct"), default="expected",
-                        help="Distinct experts per token group (default: expected under uniform routing)")
+    parser.add_argument("--expert-routing", choices=EXPERT_ROUTING_MODES, default=DEFAULT_EXPERT_ROUTING,
+                        help="Distinct experts per token group (default: %(default)s under uniform routing)")
     parser.add_argument("--stored-precision", type=str.lower, choices=STORED_PRECISIONS,
                         help="Override the model's matrix weight storage")
     parser.add_argument("--compute-precision", type=str.lower, choices=COMPUTE_PRECISIONS,
