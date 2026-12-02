@@ -54,3 +54,23 @@ Run the tests from the repository root:
 ```bash
 python3 -m unittest -v
 ```
+
+## Citation
+
+If you use this simulator in your research, please cite the CASCADE paper. [Cost-Aware cHBM-Array Accelerator for LLM Decoding](https://arxiv.org/abs/2611.40808)
+
+```bibtex
+@misc{yoon2026cascade,
+  title         = {Cost-Aware {cHBM}-Array Accelerator for {LLM} Decoding},
+  author        = {Yoon, Daegun and Han, Yunki and Wu, Jinlin and Ahn, Soohong
+                   and Kim, Jiwan and Kang, Nameun and Rhee, Myunghyun
+                   and Yi, Donghyeon and Kang, Mingoo and Kim, Joohyung
+                   and Park, Ieryung and Zhou, Minxuan and Joo, Youngpyo
+                   and Kim, Hoshik and Sim, Joonseop},
+  year          = {2026},
+  eprint        = {2611.40808},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AR},
+  url           = {https://arxiv.org/abs/2611.40808}
+}
+```
