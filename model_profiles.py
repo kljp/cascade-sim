@@ -303,9 +303,14 @@ class Model:
 
     def after_attention(self, rows, kind="full"):
         s = self.spec
-        operations = [
+        return [
             self.projection("o_projection", rows, self.q, s.hidden, "attention", s.output_bias),
             self.residual("attention_residual", rows),
+        ] + self.ffn_block(rows, kind)
+
+    def ffn_block(self, rows, kind, *, split_residual=False):
+        s = self.spec
+        operations = [
             self.norm("moe_rms_norm" if kind != "full_dense" else "ffn_rms_norm", rows),
         ]
         if kind == "full_dense":
@@ -328,12 +333,16 @@ class Model:
         if s.shared_experts:
             operations.extend(self.ffn("shared_expert", rows * s.shared_experts, s.expert_width,
                                        "shared_experts", s.shared_experts))
-        operations.append(Work(
-            "moe_combine_and_residual",
-            vector_ops=(2 * routed + rows * (1 + s.shared_experts)) * s.hidden,
-            activation_bytes=((routed + rows * (2 + s.shared_experts)) * s.hidden * BF16
-                              + routed * (BF16 + INT32)),
-        ))
+        if split_residual:
+            operations.append(Work("moe_combine", vector_ops=(2 * routed + rows * s.shared_experts) * s.hidden,
+                                   activation_bytes=((routed + rows * (1 + s.shared_experts)) * s.hidden * BF16
+                                                     + routed * (BF16 + INT32))))
+            operations.append(self.residual("ffn_residual", rows))
+        else:
+            operations.append(Work("moe_combine_and_residual",
+                                   vector_ops=(2 * routed + rows * (1 + s.shared_experts)) * s.hidden,
+                                   activation_bytes=((routed + rows * (2 + s.shared_experts)) * s.hidden * BF16
+                                                     + routed * (BF16 + INT32))))
         return operations
 
     def output_head(self, batch):

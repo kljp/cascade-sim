@@ -45,6 +45,19 @@ class RubinTP:
         # Reduce-scatter plus all-gather on a logical ring. The rate is per rank and per direction.
         return self.ring_transfer(2 * (self.devices - 1), rows * hidden * BF16 / self.devices)
 
+    def shard_ffn(self, model):
+        spec, ranks = model.spec, self.devices
+        if any(width % ranks for width in (spec.vocab, spec.expert_width, spec.dense_width)):
+            raise UnsupportedPartitionError(f"{spec.name} cannot evenly shard vocabulary and FFN widths "
+                                            f"across {ranks} Rubin devices")
+        return replace(model, spec=replace(spec, vocab=spec.vocab // ranks,
+                                           expert_width=spec.expert_width // ranks,
+                                           dense_width=spec.dense_width // ranks))
+
+    def broadcast(self, size):
+        # Forward one copy per round on the same logical ring as the other collectives.
+        return self.ring_transfer(self.devices - 1, size)
+
     def gather_token_candidates(self, batch):
         # All-gather each rank's local argmax score and its token ID.
         return self.ring_transfer(self.devices - 1, batch * (BF16 + INT32))

@@ -153,7 +153,7 @@ class AttentionWave:
     """One set of resident KV groups, scheduled in lockstep on both PEs."""
 
     def __init__(self, groups, queries_per_group, width, kv_bytes, storage, compute, sinks, finalize,
-                 chip, options, *, sequence_shards=1):
+                 chip, options, *, sequence_shards=1, cores=PES_PER_CHIPLET, update_ops=3):
         self.groups = groups
         self.rows = groups * queries_per_group
         self.width = width
@@ -162,20 +162,22 @@ class AttentionWave:
         self.storage, self.compute = storage, compute
         self.sinks = sinks and finalize
         self.sequence_shards = sequence_shards
+        self.cores = cores
+        self.update_ops = update_ops
         self.tile_size = options.tile_size * sequence_shards
-        self.pe_rows = ((groups + PES_PER_CHIPLET - 1) // PES_PER_CHIPLET) * queries_per_group
+        self.pe_rows = ((groups + cores - 1) // cores) * queries_per_group
         self.pe_groups = self.pe_rows // queries_per_group
         self.bw = chip.hbm_tbps * chip.hbm_efficiency * 1e12
         rate = chip.kv_cache_tensor_tflops or chip.tensor_tflops
-        self.tensor_rate = rate * chip.tensor_efficiency * 1e12 / PES_PER_CHIPLET
-        self.softmax_rate = options.softmax_tops * chip.tensor_efficiency * 1e12 / PES_PER_CHIPLET
+        self.tensor_rate = rate * chip.tensor_efficiency * 1e12 / cores
+        self.softmax_rate = options.softmax_tops * chip.tensor_efficiency * 1e12 / cores
         self.input_bytes = BF16 * (self.rows * width + self.rows * self.sinks)
         self.output_bytes = BF16 * self.rows * width * finalize
         query_cast = VectorWork(conversion=self.pe_rows * width * (compute != "bf16"))
         norm = normalization_work(self.pe_rows, width, self.sinks) if finalize else VectorWork()
-        merge = merge_work(self.rows, width) if sequence_shards > 1 else VectorWork()
-        query_time = vector_times(query_cast, chip, options, PES_PER_CHIPLET)
-        norm_time = vector_times(norm, chip, options, PES_PER_CHIPLET)
+        merge = VectorWork(*(ops * (sequence_shards - 1) for ops in merge_work(self.rows, width)))
+        query_time = vector_times(query_cast, chip, options, cores)
+        norm_time = vector_times(norm, chip, options, cores)
         merge_time = vector_times(merge, chip, options, PES_PER_CHIPLET)
         fixed_vector = tuple(a + b + c for a, b, c in zip(query_time, norm_time, merge_time))
         self.fixed = Service(query_prepare=sum(query_time), normalize=sum(norm_time),
@@ -197,11 +199,11 @@ class AttentionWave:
             # Score-wise max, exponentials and sums are priced on the array.
             # SIMD computes one exponential and rescales the FP32 sum and output per row.
             rows_to_update = 0 if first else self.pe_rows
-            update = VectorWork(rows_to_update * (2 * self.width + 3), special=rows_to_update)
+            update = VectorWork(rows_to_update * (2 * self.width + self.update_ops), special=rows_to_update)
             cast_elements = 2 * self.pe_groups * self.width * pe_tokens * (self.storage != self.compute)
             cast = VectorWork(conversion=cast_elements)
-            update_times = vector_times(update, self.chip, self.options, PES_PER_CHIPLET)
-            cast_time = vector_times(cast, self.chip, self.options, PES_PER_CHIPLET)[3]
+            update_times = vector_times(update, self.chip, self.options, self.cores)
+            cast_time = vector_times(cast, self.chip, self.options, self.cores)[3]
             tensor_s = 2 * scores * self.width / self.tensor_rate
             ops = (sum(update) * self.rows / self.pe_rows * min(tokens, self.sequence_shards)
                    + 2 * self.groups * self.width * tokens * (self.storage != self.compute))

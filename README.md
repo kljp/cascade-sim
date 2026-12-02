@@ -1,6 +1,6 @@
 # CASCADE Analytical Simulator
 
-Estimate prefill and decode latency, throughput, energy efficiency, and HBM capacity for three MoE models on a GPU or a configurable CASCADE package. The simulator runs on a CPU.
+Estimate prefill and decode latency, throughput, energy efficiency, and HBM capacity for three MoE models. The simulator runs on a CPU and supports GPU, CASCADE, and AMMA+Rubin decode configurations.
 
 ## Installation
 
@@ -58,6 +58,7 @@ Original profiles use BF16 for KV cache storage and compute. Qwen3 supports the 
 | `--accelerator` | Accelerator | BF16 / FP8 / FP4 dense TFLOPS | HBM bandwidth / capacity | Power |
 | --- | --- | ---: | --- | ---: |
 | `cascade` (default) | CASCADE (16 cHBM chiplets) | 352 / 704 / 1,408 | 44 TB/s / 384 GB | 1,052 W |
+| `amma+rubin` | AMMA attention package (16 chiplets), paired with Rubin GPUs below | 768 / 1,536 / 3,072 per AMMA | 44 TB/s / 576 GB per AMMA | 1,440 W per AMMA |
 | `rubin` | Rubin | 4,000 / 17,500 / 35,000 | 22 TB/s / 288 GB | 2,300 W |
 | `blackwell` | Blackwell B200 SXM | 2,250 / 4,500 / 9,000 | 8 TB/s / 180 GB | 1,000 W |
 | `h100` | H100 SXM | 989.5 / 1,979 / unavailable | 3.35 TB/s / 80 GB | 700 W |
@@ -69,13 +70,13 @@ Sources: [CASCADE paper, Table 2](https://arxiv.org/html/2611.40808v1) · [NVIDI
 - `--kv-cache-stored-precision bf16|fp16|fp8|mxfp4` controls persistent K/V capacity and HBM traffic independently of weight storage. It defaults to BF16. FP8 includes one FP32 scale per head vector, and MXFP4 includes one byte per 32 values.
 - `--kv-cache-compute-precision bf16|fp16|fp8|fp4` controls the QK and AV matmuls and defaults to the resolved `--compute-precision`. Precision conversions are estimated as vector work. Staged K/V and other activation buffers remain in BF16. In prefill and sliding-window decode, attention can read newly projected K/V from staging while reading older entries in the cache format.
 
-The CASCADE profile uses 22, 44, and 88 TFLOPS per chiplet for BF16, FP8, and FP4, respectively. The FP8 and FP4 rates are simulator assumptions scaled from the paper's BF16 rate. Projection and KV attention rates are selected independently on both Rubin prefill and CASCADE decode. Precision conversions use the SIMD engine when required. Activation buffers and D2D payloads use BF16.
+CASCADE uses 22, 44, and 88 TFLOPS per chiplet for BF16, FP8, and FP4, respectively. AMMA uses 48, 96, and 192 TFLOPS per chiplet. Their FP8 and FP4 rates are simulator assumptions scaled from each paper baseline's BF16 rate. Projection and KV attention rates are selected independently. Precision conversions use the SIMD engine when required. Activation transfers between packages use BF16. Intra-package context parallel reductions exchange FP32 attention states.
 
 Single runs, comparisons without a routing override, and parallelism sweeps default to `--expert-routing expected`. The model assumes each token independently chooses `K` distinct experts uniformly from `E` routed experts. For `N` tokens processed together, the expected number of distinct experts is `E * (1 - (1 - K/E)^N)`. In pipeline modes, the simulator uses the token count of each micro-batch. The expected count determines expert weight reads and dequantization work. The number of expert assignments remains `K * N`. Use `--expert-routing max-distinct` to assume the maximum possible number of distinct experts, `min(E, K * N)`.
 
 Use `--help` to list hardware overrides and model options. Useful options include:
 
-- `--hbm-tbps` and `--tensor-tflops` to change the hardware profile.
+- `--hbm-tbps` and `--tensor-tflops` to change the hardware profile. With AMMA+Rubin, the generic decode hardware overrides apply per Rubin GPU.
 - `--prefill-power-w` to override the dedicated Rubin GPU's 2,300 W prefill power. Use `--decode-power-w` to override power per decode GPU or CASCADE package.
 - `--prefill-chunk-size` to adjust prefill chunking, which defaults to 2,048 tokens per request.
 - `--overlap-prefill-kv-write` to estimate the ideal overlap between full attention and KV cache writes during prefill. Both operations share the same HBM bandwidth.
@@ -108,6 +109,7 @@ Use `--plots` to save the following charts for an individual run.
 | `operation_breakdown.svg` | Service-time shares of the eight largest operations in each phase and the sum of the rest |
 | `layer_breakdown.svg` | Per-layer service time with separate colors for full and sliding-window attention |
 | `parallelism_dse.svg` | CASCADE's four mode results for this workload |
+| `amma_rubin_breakdown.svg` | AMMA and Rubin operation time and the four communication paths |
 
 ## CASCADE execution and parallelism DSE
 
@@ -154,7 +156,7 @@ Each group keeps its four-chiplet ring. Adjacent groups share one physical link.
 
 Package tensor and SIMD peak rates, HBM capacity and bandwidth, and default decode power scale with chiplet count. D2D bandwidth is specified per link direction and PCIe bandwidth is specified for the package handoff. For expanded layouts the default PCIe ingress is the pair of chiplets nearest the midpoint of the west edge. Use `--host-chiplets` to give two one-indexed coordinates. The summary records the chosen ingress, physical links, package totals, and pipeline hop counts. Use `--decode-power-w` to override the package's total decode power.
 
-### Compare configurations
+## Compare configurations
 
 `cascade_sim.py` accepts one accelerator profile per run. Use `compare.py` to run several configurations of the same workload. The [example config](comparison.example.json) compares 16-chiplet CASCADE, 36-chiplet CASCADE, and Rubin.
 
@@ -168,7 +170,7 @@ The runner reads each case's `summary.json` and writes `comparison.csv`, `compar
 
 To redraw the comparison using the saved results, run `python3 compare.py --replot results/package-comparison`.
 
-### Parallelism sweep
+## CASCADE parallelism sweep
 
 Run a design space exploration across three models, six batch sizes (1, 2, 4, 8, 16, 32), and four final sequence lengths (12,500, 25,000, 50,000, 100,000). Final length includes the prompt and all generated tokens.
 
@@ -188,8 +190,9 @@ Set `--devices N` to model several Rubin GPUs or CASCADE decode packages as one 
 | --- | --- | ---: |
 | `rubin` | TP across all decode GPUs | NVLink, 1,800 GB/s per GPU |
 | `cascade` | PP across packages, with one common intra-package mode | PCIe, 128 GB/s per boundary |
+| `amma+rubin` | Attention–FFN disaggregation with independent TP degrees | PCIe P2P within AMMA, NVLink within Rubin, and host-staged PCIe between masters |
 
-The defaults use the directional rates in [CASCADE Table 2](https://arxiv.org/html/2611.40808v1). Rubin uses a logical ring for NVLink collectives. The model checks peak memory per GPU, shards the FFNs and attention heads, and replicates KV heads when the TP degree exceeds the number of KV heads. The operation breakdown reports NVLink bytes per rank and time for embedding and layer All-Reduce operations and the final token-candidate All-Gather.
+The defaults use the directional rates in [CASCADE Table 2](https://arxiv.org/html/2611.40808v1). Standalone Rubin uses a logical ring for NVLink collectives. The model checks peak memory per GPU, shards the FFNs and attention heads, and replicates KV heads when the TP degree exceeds the number of KV heads. The operation breakdown reports NVLink bytes per rank and time for embedding and layer All-Reduce operations and the final token-candidate All-Gather.
 
 CASCADE distributes consecutive layers across the packages and uses the same microbatch split for all four candidates. Each candidate applies one mode (TP, PP, TP+CP, or TP+PP) to every package. The simulator selects the mode with the shortest full decode duration, including PCIe transfers and pipeline fill and drain, among modes that fit in HBM on every chiplet. A mode is unsupported if any package has fewer layers than the mode requires pipeline stages.
 
@@ -199,7 +202,8 @@ With `--prefill on`, the dedicated Rubin GPU is in addition to the `--devices` d
 
 | Link | Default fixed latency | Overrides |
 | --- | ---: | --- |
-| D2D | 15 ns per hop | `--d2d-hop-ns`, `--d2d-gbps` |
+| CASCADE D2D | 15 ns per hop | `--d2d-hop-ns`, `--d2d-gbps` |
+| AMMA D2D | 15 ns per hop | Fixed at 1,500 GB/s per direction |
 | NVLink | 900 ns per collective round | `--nvlink-hop-ns`, `--nvlink-gbps` |
 | PCIe | 1,500 ns per hop | `--pcie-hop-ns`, `--pcie-gbps` |
 
@@ -215,11 +219,30 @@ python3 cascade_sim.py --accelerator cascade --devices 4 \
 
 In a comparison config, set `devices` in each case to compare device counts under the same workload. Each CASCADE package uses the case's `chiplets` setting.
 
+### AMMA+Rubin decode
+
+Use `--accelerator amma+rubin --devices AMMA,RUBIN` with two positive device counts. For example, `--devices 2,1` uses two AMMA attention packages and one Rubin FFN GPU. In a comparison config, use the case option `"devices": "2,1"`.
+
+```bash
+python3 cascade_sim.py --accelerator amma+rubin --devices 2,1 \
+  --model gpt-oss-120b --batch-size 32 --context-length 25000 --plots --output-format text
+```
+
+AMMA runs attention normalization, QKV projection, RoPE, KV append, attention, and output projection. Rubin runs embedding, attention residual, FFN normalization, routing, dense or expert FFNs, and the LM head. AMMA packages divide the KV heads evenly by TP. Within each package, TP assigns one KV head per chiplet group and CP shards its sequence across the group's chiplets. With two AMMAs, GPT-OSS and GLM use TP4 × CP4 per package and Qwen3 uses TP2 × CP8. Rubin shards the FFN and vocabulary evenly across its GPUs. Incompatible partitions are reported as unsupported.
+
+Each AMMA package has 16 chiplets in a 4 × 4 nearest-neighbor mesh with 24 D2D links. AMMA uses fixed TP+CP and its own 12-core-per-chiplet attention model with 32 KiB per core. Default KV blocks contain 32 tokens for GPT-OSS, 16 for Qwen3, and 8 for GLM. The Tensor array prices score-wise softmax at 24 TOPS per chiplet. FP32 SIMD updates the running state once per subsequent block. The model overlaps eligible HBM, Tensor, and SIMD work inside attention. CASCADE's parallelism sweep, package-size overrides, and attention and GEMM tile flags apply only to CASCADE. [AMMA architecture](https://arxiv.org/abs/2604.26103) · [CASCADE evaluation, Sections 6.2 and 7.3](https://arxiv.org/html/2611.40808v1)
+
+Every decode layer sends the hidden activation from the master Rubin through host memory to the master AMMA. The AMMA master broadcasts it over PCIe P2P. After attention, each AMMA sends its output projection partial sum back to the AMMA master, which reduces the results and returns the activation through host memory. The Rubin master broadcasts it over NVLink before FFN. The FFN All-Reduce makes the next activation available on the Rubin master.
+
+The model assumes a P2P-capable PCIe switch for the AMMA group and sums peer messages sharing the master port. Each host-staged direction uses two serial PCIe DMA legs. `--pcie-gbps` and `--pcie-hop-ns` set the bandwidth per direction and fixed latency per DMA leg. `--nvlink-gbps` and `--nvlink-hop-ns` apply when the Rubin group has multiple GPUs. With prefill enabled, the dedicated Rubin hands the prompt KV to the AMMA group via the master AMMA.
+
+Decode latency covers one batch at a time and sums the exposed operation and transfer times over every decode step. The summary records AMMA chiplet and Rubin GPU capacity separately. Tokens/J uses the sum of all participating decode devices' TDPs. The operation CSV reports the executor and link-specific byte, latency, and DMA-leg counts. D2D bytes count chiplet link traffic on the critical collective, and NVLink bytes use the per-rank ring accounting.
+
 ## Estimation method
 
 Most operation latencies use the maximum of compute time and HBM transfer time, plus optional launch overhead. CASCADE decode GQA uses the tile schedule described above. The default settings use dense peak rates and fixed phase power. Capacity includes resident weights, KV cache, an activation workspace estimate, and a configurable HBM reserve.
 
-CASCADE analytically estimates critical-rank operation costs and schedules stage and boundary-link availability across micro-batches. The raw operation times are service times and can overlap across stages. The decode summary uses the pipeline makespan. The PCIe handoff assumes streaming and takes the maximum of the applicable PCIe, D2D, and HBM write times. Handoff energy uses the configured power of the prefill GPU and the decode devices.
+CASCADE analytically estimates critical-rank operation costs and schedules stage and boundary-link availability across micro-batches. The raw operation times are service times and can overlap across stages. The decode summary uses the pipeline makespan. The CASCADE KV handoff assumes streaming and takes the maximum of the applicable PCIe, D2D, and HBM write times. Handoff energy uses the configured power of the prefill GPU and the decode devices.
 
 ## Source and tests
 
@@ -229,7 +252,8 @@ CASCADE analytically estimates critical-rank operation costs and schedules stage
 - [`cascade_backend.py`](cascade_backend.py) models rank work and pipelines. [`cascade_topology.py`](cascade_topology.py) defines physical D2D links.
 - [`cascade_attention.py`](cascade_attention.py) models the CASCADE attention tile pipeline and SIMD state updates. [`cascade_gemm.py`](cascade_gemm.py) prices GEMM tile traffic and startup and drain costs.
 - [`rubin_backend.py`](rubin_backend.py) defines Rubin's TP partition and NVLink collective costs.
-- [`test_simulator.py`](test_simulator.py) and [`test_cascade.py`](test_cascade.py) check timing, capacity, and report accounting.
+- [`amma_backend.py`](amma_backend.py) models AMMA attention, FFN placement, and master-to-master transfers.
+- [`test_simulator.py`](test_simulator.py), [`test_cascade.py`](test_cascade.py), and [`test_amma.py`](test_amma.py) check timing, capacity, and report accounting.
 
 Run the tests from the repository root:
 

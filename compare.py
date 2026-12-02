@@ -8,6 +8,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from amma_backend import ACCELERATOR as AMMA_RUBIN, device_counts
 from cascade_attention import ATTENTION_OPTIONS
 from cascade_gemm import GEMM_OPTIONS
 from cascade_sim import (CASCADE_NETWORK_OPTIONS, RUBIN_NETWORK_OPTIONS, UNSUPPORTED_CONFIGURATION_EXIT,
@@ -60,7 +61,13 @@ def load_cases(path):
         if options.keys() & {"model", *WORKLOAD_OPTIONS}:
             raise ValueError(f"Set the model and workload only in common (case {name})")
         accelerator = options["accelerator"].lower()
-        multi_rubin = accelerator == "rubin" and options.get("devices", common.get("devices", 1)) not in (None, 1)
+        effective_devices = options.get("devices", common.get("devices"))
+        multi_rubin = accelerator == "rubin" and effective_devices not in (None, 1, "1")
+        if accelerator == AMMA_RUBIN and effective_devices is not None:
+            try:
+                multi_rubin = device_counts(effective_devices, accelerator)[1] > 1
+            except ValueError:
+                pass  # Let the case report its own invalid device counts.
         inherited = {key: value for key, value in common.items()
                      if (accelerator == "cascade" or key not in (*CASCADE_NETWORK_OPTIONS, *ATTENTION_OPTIONS,
                                                                  *GEMM_OPTIONS))

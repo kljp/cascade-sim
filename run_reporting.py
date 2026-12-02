@@ -53,7 +53,8 @@ def comparison_rows(reports):
                "reason": report.get("reason"), "output_directory": report["run"]["output_directory"]}
         system = report.get("system", {})
         row.update(devices=system.get("devices"), interconnect=system.get("interconnect"),
-                   device_parallelism=system.get("parallelism"), package_modes=system.get("package_modes"))
+                   device_parallelism=system.get("parallelism"), package_modes=system.get("package_modes"),
+                   amma_devices=system.get("amma_devices"), rubin_devices=system.get("rubin_devices"))
         precision = report.get("precision", {})
         for field in ("stored_precision", "compute_precision", "kv_cache_stored_precision", "kv_cache_compute_precision"):
             row[field] = precision.get(field)
@@ -101,6 +102,8 @@ def format_comparison(report):
         if row["interconnect"]:
             lines.append(f"{name}: {row['device_parallelism'].upper()} across {row['devices']} devices | "
                          f"Interconnect: {row['interconnect'].upper()}")
+        if row["amma_devices"]:
+            lines.append(f"{name}: {row['amma_devices']} AMMA package(s), {row['rubin_devices']} Rubin GPU(s)")
         if row["compute_precision"]:
             lines.append(f"{name}: Stored / compute: {row['stored_precision']} / {row['compute_precision']} | "
                          f"KV stored / compute: {row['kv_cache_stored_precision']} / {row['kv_cache_compute_precision']}")
@@ -149,7 +152,20 @@ def format_report(summary):
     ):
         lines.extend(("", heading))
         for key, value in summary[section].items():
+            if key == "communication":
+                for link, stats in value.items():
+                    lines.append(f"  {link}: {display_number(stats['ms'])} ms, {stats['bytes']:,.0f} bytes")
+                continue
             lines.append(f"  {key}: {value}")
+
+    if "amma_parameters" in summary:
+        lines.extend(("", "AMMA package parameters"))
+        for key, value in summary["amma_parameters"].items():
+            if key not in ("package_topology", "last_step_attention"):
+                lines.append(f"  {key}: {value}")
+        for kind, attention in summary["amma_parameters"].get("last_step_attention", {}).items():
+            lines.append(f"  Last {kind} attention: {display_number(attention['latency_us'])} us, "
+                         f"HBM bound {display_number(attention['hbm_bound_us'])} us, {attention['bottleneck']}-bound")
 
     if "cascade_attention" in summary:
         lines.extend(("", "CASCADE decode attention"))
@@ -201,12 +217,17 @@ def format_report(summary):
     lines.append("")
     if "prefill" in summary:
         lines.append(f"TTFT (ms): {display_number(summary['prefill']['ttft_ms'])}")
-    lines.extend((
-        f"Mean TPOT (ms): {display_number(summary['decode']['mean_tpot_ms'])}",
-        f"Decode peak HBM ({'GB/chiplet' if 'parallelism' in summary else 'GB/GPU'}): "
-        f"{display_number(summary['memory']['peak_estimate_gb'])}"
-        f" / {summary['memory']['capacity_gb']:g}",
-    ))
+    lines.append(f"Mean TPOT (ms): {display_number(summary['decode']['mean_tpot_ms'])}")
+    memory = summary["memory"]
+    if "amma_parameters" in summary:
+        for device, label in (("decode_amma", "AMMA GB/chiplet"), ("decode_rubin", "Rubin GB/GPU")):
+            capacity = memory[device]
+            lines.append(f"Decode peak HBM ({label}): {display_number(capacity['peak_estimate_gb'])}"
+                         f" / {capacity['capacity_gb']:g}")
+    else:
+        units = "GB/chiplet" if "parallelism" in summary else "GB/GPU"
+        lines.append(f"Decode peak HBM ({units}): {display_number(memory['peak_estimate_gb'])}"
+                     f" / {memory['capacity_gb']:g}")
     if "prefill" in summary:
         memory = summary["memory"]
         lines.append(f"Prefill peak HBM (GB/GPU): {display_number(memory['prefill_peak_estimate_gb'])}"

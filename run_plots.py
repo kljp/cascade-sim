@@ -116,11 +116,40 @@ def write_plots(directory, summary, rows, layers):
     if "parallelism_candidates" in summary:
         charts["parallelism_dse.svg"] = parallelism_figure(
             summary["parallelism_candidates"], summary["parallelism"])
+    if "amma_parameters" in summary and "decode" in phases:
+        charts["amma_rubin_breakdown.svg"] = amma_rubin_figure(rows)
     with rc_context({"svg.fonttype": "none"}):
         for filename, figure in charts.items():
             if summary["status"] == "oom":
                 figure.suptitle(f"{figure.get_suptitle()}\nOOM — estimates assume sufficient HBM")
             figure.savefig(directory / filename)
+
+
+def amma_rubin_figure(rows):
+    labels = {
+        "amma": "AMMA operations", "rubin": "Rubin operations", "d2d": "AMMA D2D",
+        "pcie_p2p": "AMMA PCIe P2P", "pcie_host": "Host-staged PCIe", "nvlink": "Rubin NVLink",
+    }
+    totals = dict.fromkeys(labels, 0.0)
+    for row in rows:
+        if row["phase"] != "decode":
+            continue
+        link_time = 0.0
+        for link in ("d2d", "pcie_p2p", "pcie_host", "nvlink"):
+            value = row[f"{link}_ms"]
+            totals[link] += value
+            link_time += value
+        if row["executor"] in ("amma", "rubin"):
+            totals[row["executor"]] += max(0, row["latency_ms"] - link_time)
+    figure = Figure(figsize=(8, 3.4), layout="constrained")
+    figure.suptitle("AMMA+Rubin decode latency breakdown")
+    axis = figure.subplots()
+    bars = axis.barh(list(labels.values()), list(totals.values()), color=PHASE_COLORS["decode"])
+    axis.bar_label(bars, fmt="%.3f", padding=4)
+    axis.invert_yaxis()
+    axis.set_xlabel("Latency (ms)")
+    axis.margins(x=.15)
+    return figure
 
 
 def write_comparison_plot(directory, rows):

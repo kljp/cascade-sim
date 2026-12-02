@@ -1,4 +1,4 @@
-"""GPU and CASCADE analytical latency and energy model. Run with --help for options."""
+"""Analytical latency and energy model for GPU, CASCADE, and AMMA+Rubin inference."""
 
 import argparse
 import csv
@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+import amma_backend as amma
 from cascade_attention import (ATTENTION_OPTIONS, ATTENTION_SERVICE_FIELDS, AttentionOptions,
                                add_attention_arguments, attention_from_arguments)
 from cascade_backend import DEFAULT_D2D_HOP_NS, DEFAULT_PCIE_HOP_NS, Network, evaluate, operation_rows
@@ -147,6 +148,7 @@ GPU_PROFILES = {
 }
 DEFAULT_ACCELERATOR = "cascade"
 CASCADE_PROFILE = GPUProfile("CASCADE", 22, 44, 88, .256, 2.75, 24, 1052)
+AMMA_CHIPLET_PROFILE = GPUProfile("AMMA", 48, 96, 192, .256, 2.75, 36, 1440)
 
 
 @dataclass(frozen=True)
@@ -502,10 +504,11 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
              precision=None, expert_routing=DEFAULT_EXPERT_ROUTING, cascade_network=Network(), devices=1,
              nvlink_gbps=DEFAULT_NVLINK_GBPS, nvlink_hop_ns=DEFAULT_NVLINK_HOP_NS, prefill=False,
              attention_options=AttentionOptions(), gemm_tile=GemmTile()):
-    if type(devices) is not int or devices < 1:
-        raise ValueError("Device count must be a positive integer")
-    if devices > 1 and accelerator not in ("rubin", "cascade"):
-        raise ValueError("Multi-device simulation supports Rubin and CASCADE")
+    counts = amma.device_counts(devices, accelerator)
+    hybrid = accelerator == amma.ACCELERATOR
+    devices = sum(counts) if hybrid else counts
+    if devices > 1 and not hybrid and accelerator not in ("rubin", "cascade"):
+        raise ValueError("Multi-device simulation supports Rubin, CASCADE, and AMMA+Rubin")
     model = resolve_model(model_name, precision, stored_precision, compute_precision,
                           kv_cache_stored_precision, kv_cache_compute_precision, expert_routing)
     prefill = prefill and workload.context_length is None
@@ -518,7 +521,7 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
     tp = RubinTP(devices, nvlink_gbps, nvlink_hop_ns) if accelerator == "rubin" and devices > 1 else None
     rank_model = tp.shard(model) if tp else model
     chiplet_count = len(cascade_network.topology.chiplets) if cascade else 0
-    profile = CASCADE_PROFILE if cascade else GPU_PROFILES[accelerator]
+    profile = CASCADE_PROFILE if cascade else GPU_PROFILES["rubin" if hybrid else accelerator]
     rubin = GPU_PROFILES["rubin"]
     preset = (cascade_profile(model.compute_precision, chiplet_count)
               if cascade else replace(profile.configure(model.compute_precision), prefill_power_w=rubin.power_w))
@@ -533,7 +536,7 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
     steps = workload.decode_steps
     batch = workload.batch_size
     generated = batch * workload.generated_per_request
-    cascade_report = {}
+    accelerator_report = {}
     path = None
     unsupported = False
     decode_power = gpu.decode_power_w * devices
@@ -549,7 +552,7 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
         status = "oom" if memory["oom_phases"] else "unsupported" if unsupported else "ok"
         decode = operation_rows(model, gpu, workload, chosen, status)
         path = best.get("handoff") if best else None
-        cascade_report = {
+        accelerator_report = {
             "parallelism": best["parallelism"] if feasible else None,
             "estimated_parallelism": best["parallelism"] if best else None,
             "parallelism_candidates": candidates,
@@ -564,6 +567,20 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
                 "decode_power_per_chiplet_w": gpu.decode_power_w / chiplet_count,
             },
             "breakdown_accounting": "critical-rank service time; decode latency is pipeline makespan",
+        }
+    elif hybrid:
+        mapping = amma.Mapping.build(model, counts)
+        nvlink = RubinTP(mapping.rubin_devices, nvlink_gbps, nvlink_hop_ns) if mapping.rubin_devices > 1 else None
+        chip = replace(AMMA_CHIPLET_PROFILE.configure(model.compute_precision),
+                       reserve_gb=.125,
+                       kv_cache_tensor_tflops=AMMA_CHIPLET_PROFILE.tensor_rate(model.kv_cache_compute_precision))
+        decode, memory, settings, first_ms, last_ms, path = amma.simulate_decode(
+            model, workload, chip, gpu, mapping, cascade_network, nvlink, prefill=prefill)
+        decode_ms = math.fsum(row["latency_ms"] for row in decode)
+        decode_power = chip.decode_power_w * mapping.amma_devices + gpu.decode_power_w * mapping.rubin_devices
+        accelerator_report = {
+            "amma_parameters": settings,
+            "breakdown_accounting": "critical-rank operations and exposed transfers; one batch at a time",
         }
     else:
         memory = decode_capacity(workload, gpu, rank_model)
@@ -590,6 +607,21 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
                       bandwidth_gbps_per_direction=cascade_network.pcie_gbps, hop_ns=cascade_network.pcie_hop_ns,
                       pcie_decode_service_ms=best["pcie_service_ms"] if best else None,
                       pcie_decode_bytes=best["pcie_bytes"] if best else None)
+    if hybrid:
+        system.update(parallelism="afd", interconnect="host-staged-pcie",
+                      amma_devices=mapping.amma_devices, rubin_devices=mapping.rubin_devices,
+                      amma_master_package=1, rubin_master_gpu=1,
+                      amma_package_tp_degree=mapping.amma_devices, amma_chiplet_tp_degree=mapping.tp,
+                      amma_chiplet_cp_degree=mapping.cp, rubin_ffn_tp_degree=mapping.rubin_devices,
+                      amma_inter_package_link="pcie-p2p" if mapping.amma_devices > 1 else None,
+                      rubin_inter_gpu_link="nvlink" if nvlink else None,
+                      pcie_gbps_per_direction=cascade_network.pcie_gbps, pcie_leg_ns=cascade_network.pcie_hop_ns,
+                      d2d_gbps_per_direction=amma.D2D_GBPS, d2d_hop_ns=amma.D2D_HOP_NS,
+                      nvlink_gbps_per_direction=nvlink.nvlink_gbps if nvlink else None,
+                      nvlink_round_ns=nvlink.hop_ns if nvlink else None,
+                      communication={link: {"ms": math.fsum(row[f"{link}_ms"] for row in decode),
+                                            "bytes": sum(row[f"{link}_bytes"] for row in decode)}
+                                     for link in amma.LINKS})
     decode_metrics = phase_metrics(batch * steps, decode_ms, decode_power)
     phase_report = {}
     prefill_rows = []
@@ -606,6 +638,11 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
         if tp:
             for row in prefill_rows:
                 row.update(nvlink_ms=0, nvlink_bytes=0)
+        if hybrid:
+            for row in prefill_rows:
+                row.update(executor="prefill_rubin", pcie_dma_legs=0)
+                row.update({f"{link}_{unit}": 0 for link in amma.LINKS for unit in ("ms", "bytes")})
+                row.update({f"attention_{name}_ms": 0 for name in ATTENTION_SERVICE_FIELDS})
         prefill_ms = math.fsum(row["latency_ms"] for row in prefill_rows)
         prefill_metrics = phase_metrics(batch * workload.input_seq_len, prefill_ms, prefill_gpu.prefill_power_w)
         if path:
@@ -640,14 +677,17 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
         del gpu_parameters["prefill_power_w"]
     if cascade:
         gpu_parameters.update(chiplets=chiplet_count, parameter_scope="per chiplet except phase power")
+    if hybrid:
+        gpu_parameters["parameter_scope"] = "per Rubin GPU"
     return {
         "model": model.spec.name,
         "accelerator": accelerator,
         "gpu_profile": (f"CASCADE ({devices} x {chiplet_count} chiplets)" if cascade and devices > 1
                         else f"CASCADE ({chiplet_count} chiplets)" if cascade
+                        else f"AMMA+Rubin ({mapping.amma_devices} AMMA, {mapping.rubin_devices} Rubin)" if hybrid
                         else f"{profile.name} TP{devices}" if tp else profile.name),
         "system": system,
-        **cascade_report,
+        **accelerator_report,
         "status": status,
         "precision": {"preset": precision or ("custom" if any(x is not None for x in (
             stored_precision, compute_precision, kv_cache_stored_precision, kv_cache_compute_precision))
@@ -710,7 +750,7 @@ def layer_breakdown(rows):
         key = (row["phase"], row["layer"], row["layer_type"])
         layers.setdefault(key, []).append(row)
     fields = tuple(name for name in rows[0]
-                   if name not in ("phase", "layer", "layer_type", "operation", "run_status"))
+                   if name not in ("phase", "layer", "layer_type", "operation", "executor", "run_status"))
     return [
         {
             "phase": phase,
@@ -758,10 +798,10 @@ def network_from_arguments(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--model", type=str.lower, choices=MODEL_PROFILES, default="gpt-oss-120b")
-    parser.add_argument("--accelerator", "--gpu", type=str.lower, choices=("cascade", *GPU_PROFILES),
+    parser.add_argument("--accelerator", "--gpu", type=str.lower, choices=("cascade", amma.ACCELERATOR, *GPU_PROFILES),
                         action="append", help="One accelerator profile (default: cascade)")
-    parser.add_argument("--devices", type=int, default=1,
-                        help="Number of Rubin GPUs or CASCADE decode packages (default: 1)")
+    parser.add_argument("--devices", default=1, metavar="N|AMMA,RUBIN",
+                        help="Decode device count (default: 1), or AMMA and Rubin counts for AMMA+Rubin")
     parser.add_argument("--prefill", choices=("on", "off"), default="off",
                         help="Include prefill on a dedicated Rubin GPU and KV handoff (default: off)")
     parser.add_argument("--precision", choices=PRECISION_PRESETS,
@@ -809,12 +849,17 @@ def main():
     if len(accelerators) != 1:
         parser.error("Specify one --accelerator. Use compare.py to evaluate multiple configurations.")
     accelerator = accelerators[0]
+    try:
+        devices = amma.device_counts(args.devices, accelerator)
+    except ValueError as error:
+        parser.error(str(error))
     if accelerator != "cascade":
         cascade_options = [f"--{key}" for key in (*CASCADE_NETWORK_OPTIONS, *ATTENTION_OPTIONS, *GEMM_OPTIONS)
                            if getattr(args, key.replace("-", "_")) is not None]
         if cascade_options:
             parser.error(f"CASCADE-only options: {', '.join(cascade_options)}")
-    if (accelerator != "rubin" or args.devices == 1) and any(
+    rubin_count = devices[1] if accelerator == amma.ACCELERATOR else devices if accelerator == "rubin" else 0
+    if rubin_count < 2 and any(
         getattr(args, key.replace("-", "_")) is not None for key in RUBIN_NETWORK_OPTIONS
     ):
         parser.error("NVLink options require multiple Rubin GPUs")
@@ -839,7 +884,7 @@ def main():
             kv_cache_stored_precision=args.kv_cache_stored_precision,
             kv_cache_compute_precision=args.kv_cache_compute_precision, gpu_overrides=gpu_overrides,
             precision=args.precision, expert_routing=args.expert_routing, cascade_network=network_from_arguments(args),
-            devices=args.devices, nvlink_gbps=DEFAULT_NVLINK_GBPS if args.nvlink_gbps is None else args.nvlink_gbps,
+            devices=devices, nvlink_gbps=DEFAULT_NVLINK_GBPS if args.nvlink_gbps is None else args.nvlink_gbps,
             nvlink_hop_ns=DEFAULT_NVLINK_HOP_NS if args.nvlink_hop_ns is None else args.nvlink_hop_ns,
             prefill=args.prefill == "on", attention_options=attention_from_arguments(args),
             gemm_tile=gemm_from_arguments(args))
