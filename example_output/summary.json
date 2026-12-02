@@ -1,6 +1,21 @@
 {
   "model": "GPT-OSS-120B",
+  "accelerator": "rubin",
   "gpu_profile": "Rubin / CASCADE research baseline with CLI overrides",
+  "status": "ok",
+  "precision": {
+    "stored_precision": "mixed",
+    "stored_precision_by_component": {
+      "embedding": "bf16",
+      "attention": "bf16",
+      "router": "bf16",
+      "routed_experts": "mxfp4",
+      "lm_head": "bf16"
+    },
+    "compute_precision": "bf16",
+    "activation_precision": "bf16",
+    "kv_cache_precision": "bf16"
+  },
   "workload": {
     "input_seq_len": 8192,
     "final_seq_len": 100000,
@@ -32,7 +47,9 @@
     "prefill_peak_estimate_gb": 70.92971072,
     "decode_peak_estimate_gb": 96.780733056,
     "peak_estimate_gb": 96.780733056,
-    "reserve_gb": 2
+    "reserve_gb": 2,
+    "oom_phases": [],
+    "shortfall_gb": 0.0
   },
   "prefill": {
     "tokens": 65536,
