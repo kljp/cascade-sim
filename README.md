@@ -11,7 +11,8 @@ python3 cascade_sim.py \
   --input-seq-len 8192 \
   --final-seq-len 100000 \
   --batch-size 8 \
-  --out-dir results/rubin_b8
+  --run-name rubin-b8 \
+  --output-format text
 ```
 
 | Required argument | Meaning |
@@ -29,15 +30,27 @@ Use `--help` to list hardware overrides and model options. Useful options includ
 
 ## Read the results
 
-The summary prints to the terminal. With `--out-dir`, the simulator also saves these files:
+The terminal summary includes the workload, hardware parameters, model options, and phase results. JSON is the default terminal format. Use `--output-format text` for a table.
+
+Each run saves its own results under `results/<UTC-timestamp>_<run-name>/`. Omit `--run-name` for a timestamp-only directory. Use `--runs-dir` to change the parent directory or `--out-dir` to choose an exact new directory. Existing runs are kept when a name is reused.
 
 | File | Contents |
 | --- | --- |
-| `summary.json` | Phase latency, tokens/s, energy, tokens/J, TTFT, TPOT, and estimated HBM use |
+| `summary.json` | Run ID and UTC start time, simulation inputs, phase latency, tokens/s, energy, tokens/J, TTFT, TPOT, and estimated HBM use |
 | `operation_breakdown.csv` | Phase and layer breakdown by operation, including latency, FLOPs, HBM traffic, and bottlenecks |
 | `layer_breakdown.csv` | Totals for each of the 36 Transformer layers, the embedding, and the output head |
 
 Prefill throughput counts input tokens across the batch. Prefill also produces the first generated token, and decode throughput counts subsequent generated tokens. End-to-end throughput counts all generated tokens. Tokens/J uses the configured phase power. The [example reports](example_output/) reproduce the quick-start workload.
+
+### Save charts
+
+Install the optional plotting dependency with `python3 -m pip install "matplotlib>=3.6"`, then add `--plots` to the run command.
+
+| SVG | Contents |
+| --- | --- |
+| `phase_metrics.svg` | Prefill, decode, and end-to-end latency, throughput, and tokens/J |
+| `operation_breakdown.svg` | Latency shares of the eight largest operations in each phase and the sum of the rest |
+| `layer_breakdown.svg` | Per-layer latency with separate colors for full and sliding-window attention |
 
 ## Model defaults
 
@@ -47,6 +60,7 @@ The Rubin profile uses 4,000 dense BF16 TFLOPS, 22 TB/s HBM bandwidth, 288 GB of
 
 - [`cascade_sim.py`](cascade_sim.py) contains the CLI, timing model, and report generation.
 - [`gpt_oss.py`](gpt_oss.py) defines the GPT-OSS-120B operations and memory traffic.
+- [`run_reporting.py`](run_reporting.py) handles run naming and terminal reports. [`run_plots.py`](run_plots.py) generates the optional SVGs.
 - [`test_simulator.py`](test_simulator.py) checks timing, capacity, and report accounting.
 
 Run the tests from the repository root:

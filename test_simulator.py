@@ -1,11 +1,16 @@
+import json
 import math
+import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import cascade_sim as sim
 import gpt_oss as model
+from run_reporting import create_run_directory
 
 
 class ModelTests(unittest.TestCase):
@@ -93,6 +98,41 @@ class ModelTests(unittest.TestCase):
             sim.simulate(sim.Workload(8192, 100_000, 128))
         with self.assertRaisesRegex(ValueError, "input length"):
             sim.Workload(300, 200, 1)
+
+
+class ReportingTests(unittest.TestCase):
+    def test_identical_timestamp_and_run_name_create_separate_directories(self):
+        with tempfile.TemporaryDirectory() as output:
+            start = datetime(2026, 12, 2, tzinfo=timezone.utc)
+            first = create_run_directory(start, "rubin-b8", Path(output))
+            marker = first / "summary.json"
+            marker.write_text("first run", encoding="utf-8")
+            second = create_run_directory(start, "rubin-b8", Path(output))
+            self.assertEqual(first.name, "20261202T000000.000000Z_rubin-b8")
+            self.assertEqual(second.name, first.name + "_2")
+            self.assertEqual(marker.read_text(encoding="utf-8"), "first run")
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                create_run_directory(start, None, Path(output), first)
+
+    def test_cli_writes_csvs_and_preserves_json_stdout(self):
+        with tempfile.TemporaryDirectory() as output:
+            root = Path(output)
+            command = [
+                sys.executable, "-S", str(Path(sim.__file__).resolve()),
+                "--input-seq-len", "128", "--final-seq-len", "130", "--batch-size", "2",
+                "--runs-dir", str(root), "--run-name", "rubin",
+            ]
+            cli = json.loads(subprocess.check_output(command, text=True))
+            output_dir = Path(cli["run"]["output_directory"])
+            self.assertEqual(output_dir.parent, root)
+            self.assertTrue(output_dir.name.endswith("_rubin"))
+            self.assertEqual(json.loads((output_dir / "summary.json").read_text()), cli)
+            self.assertEqual({path.name for path in output_dir.iterdir()},
+                             {"summary.json", "operation_breakdown.csv", "layer_breakdown.csv"})
+            text_report = subprocess.check_output(command + ["--output-format", "text"], text=True)
+            self.assertIn("input_seq_len: 128", text_report)
+            self.assertIn("Tokens/J", text_report)
+            self.assertEqual(len(list(root.iterdir())), 2)
 
 
 if __name__ == "__main__":

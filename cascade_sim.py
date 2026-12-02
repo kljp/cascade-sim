@@ -4,11 +4,14 @@ import argparse
 import csv
 import json
 import math
+import shutil
 import sys
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import gpt_oss as model
+from run_reporting import create_run_directory, format_report, run_name
 
 GB = 10**9
 TERA = 10**12
@@ -370,12 +373,18 @@ def write_reports(directory, summary_json, rows):
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "summary.json").write_text(summary_json + "\n", encoding="utf-8")
     write_csv(directory / "operation_breakdown.csv", rows)
+    layers = layer_breakdown(rows)
+    write_csv(directory / "layer_breakdown.csv", layers)
+    return layers
+
+
+def layer_breakdown(rows):
     layers = {}
     for row in rows:
         key = (row["phase"], row["layer"], row["layer_type"])
         layers.setdefault(key, []).append(row)
     fields = tuple(name for name in rows[0] if name not in ("phase", "layer", "layer_type", "operation"))
-    write_csv(directory / "layer_breakdown.csv", [
+    return [
         {
             "phase": phase,
             "layer": layer,
@@ -383,7 +392,7 @@ def write_reports(directory, summary_json, rows):
             **{field: math.fsum(row[field] for row in group) for field in fields},
         }
         for (phase, layer, kind), group in layers.items()
-    ])
+    ]
 
 
 def main():
@@ -391,7 +400,15 @@ def main():
     parser.add_argument("--input-seq-len", required=True, type=int, help="Prompt tokens per request")
     parser.add_argument("--final-seq-len", required=True, type=int, help="Prompt plus generated tokens")
     parser.add_argument("--batch-size", required=True, type=int, help="Same-length requests in one batch")
-    parser.add_argument("--out-dir", type=Path, help="Write JSON and the two breakdown CSV files")
+    output = parser.add_argument_group("run reports")
+    location = output.add_mutually_exclusive_group()
+    location.add_argument("--runs-dir", type=Path, default=Path("results"),
+                          help="Parent directory for timestamped runs (default: results)")
+    location.add_argument("--out-dir", type=Path, help="Use an exact new output directory")
+    output.add_argument("--run-name", type=run_name, help="Run label using letters, digits, - or _")
+    output.add_argument("--output-format", choices=("json", "text"), default="json",
+                        help="CLI summary format (default: json)")
+    output.add_argument("--plots", action="store_true", help="Save SVG charts (requires matplotlib)")
     settings = parser.add_argument_group("analytical model")
     settings.add_argument("--prefill-chunk-size", type=int, default=Options.prefill_chunk_size)
     settings.add_argument("--prefill-query-tile", type=int, default=Options.prefill_query_tile)
@@ -401,17 +418,40 @@ def main():
         hardware.add_argument("--" + field.replace("_", "-"), type=float, default=default,
                               help=f"default: {default}")
     args = parser.parse_args()
+    started_at = datetime.now(timezone.utc)
     try:
+        if args.plots:
+            try:
+                from run_plots import write_plots
+            except ModuleNotFoundError as error:
+                if error.name == "matplotlib":
+                    raise ValueError(
+                        '--plots requires matplotlib. Install it with python3 -m pip install "matplotlib>=3.6".'
+                    ) from error
+                raise
         workload = Workload(args.input_seq_len, args.final_seq_len, args.batch_size)
         gpu = GPU(**{field: getattr(args, field) for field in asdict(GPU())})
         options = Options(args.prefill_chunk_size, args.prefill_query_tile, args.overlap_prefill_kv_write)
         summary, rows = simulate(workload, gpu, options)
-        summary_json = json.dumps(summary, indent=2, allow_nan=False)
-        if args.out_dir:
-            write_reports(args.out_dir, summary_json, rows)
+        directory = create_run_directory(started_at, args.run_name, args.runs_dir, args.out_dir)
+        try:
+            summary["run"] = {
+                "id": directory.name,
+                "name": args.run_name,
+                "started_at_utc": started_at.isoformat(timespec="microseconds"),
+                "output_directory": str(directory),
+                "plots": args.plots,
+            }
+            summary_json = json.dumps(summary, indent=2, allow_nan=False)
+            layers = write_reports(directory, summary_json, rows)
+            if args.plots:
+                write_plots(directory, summary, rows, layers)
+        except Exception:
+            shutil.rmtree(directory)
+            raise
     except (ValueError, OSError) as error:
         parser.exit(2, f"{error}\n")
-    print(summary_json)
+    print(format_report(summary) if args.output_format == "text" else summary_json)
 
 
 if __name__ == "__main__":
