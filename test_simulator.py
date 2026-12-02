@@ -1,0 +1,99 @@
+import math
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+import cascade_sim as sim
+import gpt_oss as model
+
+
+class ModelTests(unittest.TestCase):
+    def test_checkpoint_storage_matches_openai_index(self):
+        self.assertEqual(model.weight_bytes(), 65_248_815_744)
+        self.assertEqual(model.LAYERS[:2], ("sliding", "full"))
+        self.assertEqual(model.LAYERS.count("sliding"), 18)
+        self.assertAlmostEqual(model.expected_active_experts(1), 4)
+        self.assertLess(model.expected_active_experts(32), 128)
+        self.assertAlmostEqual(model.expected_active_experts(2048), 128)
+
+    def test_prefill_attention_counts_only_visible_keys(self):
+        batch, past, end, tile = 2, 123, 259, 64
+        for kind in ("full", "sliding"):
+            window = model.WINDOW if kind == "sliding" else end
+            visible = [set(range(max(0, q + 1 - window), q + 1)) for q in range(past, end)]
+            work = model.prefill_attention(batch, past, end, kind, tile)
+            pairs = sum(map(len, visible)) * batch
+            slots = sum(len(set.union(*visible[i:i+tile])) for i in range(0, len(visible), tile))
+            self.assertEqual(work.tensor_flops, 4 * model.Q * pairs)
+            self.assertEqual(work.kv_read_bytes, slots * batch * model.KV * model.BF16)
+
+    def test_decode_aggregate_matches_explicit_steps(self):
+        gpu = replace(sim.GPU(), hbm_tbps=400, launch_us=3)
+        batch, first, steps = 3, 2, 135
+        for kind in ("full", "sliding"):
+            costs, bytes_read = [], 0
+            for context in range(first, first + steps):
+                slots = min(model.WINDOW, context) if kind == "sliding" else context
+                work = model.attention(batch, batch * slots, batch * slots)
+                costs.append(gpu.cost(work))
+                bytes_read += work.kv_read_bytes
+            tally, start_s, end_s = sim.decode_attention(batch, first, steps, kind, gpu)
+            compute_calls = sum(cost.compute_s >= cost.hbm_s for cost in costs)
+            self.assertGreater(compute_calls, 0)
+            self.assertLess(compute_calls, steps)
+            self.assertEqual(tally.compute_bound_calls, compute_calls)
+            self.assertEqual(tally.kv_read_bytes, bytes_read)
+            self.assertAlmostEqual(tally.latency_ms, sum(cost.roofline_s for cost in costs) * 1000 + 0.003 * steps)
+            self.assertAlmostEqual(start_s, costs[0].roofline_s)
+            self.assertAlmostEqual(end_s, costs[-1].roofline_s)
+
+    def test_phase_token_count_and_one_token_boundaries(self):
+        batch, prompt = 3, 128
+        for generated in (0, 1, 2, 3):
+            summary, rows = sim.simulate(sim.Workload(prompt, prompt + generated, batch))
+            self.assertEqual(summary["prefill"]["tokens"], batch * prompt)
+            self.assertEqual(summary["decode"]["steps"], max(0, generated - 1))
+            self.assertEqual(summary["end_to_end"]["generated_tokens"], batch * generated)
+            if generated == 0:
+                self.assertIsNone(summary["prefill"]["ttft_ms"])
+                self.assertFalse(any(row["operation"] == "lm_head" for row in rows))
+            if generated <= 1:
+                self.assertIsNone(summary["decode"]["mean_tpot_ms"])
+            if generated == 2:
+                self.assertAlmostEqual(summary["decode"]["mean_tpot_ms"], summary["decode"]["first_step_ms"])
+
+    def test_overlap_savings_and_phase_totals(self):
+        workload = sim.Workload(8192, 9000, 8)
+        baseline, serial = sim.simulate(workload)
+        overlap, rows = sim.simulate(workload, options=sim.Options(overlap_prefill_kv_write=True))
+        savings = overlap["prefill"]["overlap_saved_ms"]
+        self.assertGreater(savings, 0)
+        self.assertAlmostEqual(baseline["prefill"]["latency_ms"] - overlap["prefill"]["latency_ms"], savings)
+        self.assertEqual(baseline["decode"], overlap["decode"])
+        for before, after in zip(serial, rows, strict=True):
+            self.assertEqual(before["hbm_bytes"], after["hbm_bytes"])
+            if after["overlap_saved_ms"]:
+                self.assertEqual((after["phase"], after["layer_type"], after["operation"]),
+                                 ("prefill", "full", "kv_cache_write"))
+        for phase in ("prefill", "decode"):
+            total = math.fsum(row["latency_ms"] for row in rows if row["phase"] == phase)
+            self.assertAlmostEqual(overlap[phase]["latency_ms"], total)
+            self.assertAlmostEqual(overlap[phase]["tokens_per_joule"],
+                                   overlap[phase]["tokens_per_second"] / overlap[phase]["power_w"])
+            self.assertEqual(len({row["layer"] for row in rows if row["phase"] == phase}), 38)
+        with tempfile.TemporaryDirectory() as output:
+            sim.write_reports(Path(output), "{}", rows)
+            self.assertEqual(len((Path(output) / "layer_breakdown.csv").read_text().splitlines()), 77)
+
+    def test_capacity_uses_written_tokens_and_rejects_oom(self):
+        summary, _ = sim.simulate(sim.Workload(8192, 100_000, 8))
+        self.assertEqual(summary["memory"]["final_kv_cache_gb"], model.cache_bytes(8, 99_999) / 1e9)
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            sim.simulate(sim.Workload(8192, 100_000, 128))
+        with self.assertRaisesRegex(ValueError, "input length"):
+            sim.Workload(300, 200, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
