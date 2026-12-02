@@ -58,7 +58,8 @@ def format_report(summary):
         f"  stored_precision: {precision['stored_precision']}",
         f"  compute_precision: {precision['compute_precision']}",
         f"  activation_precision: {precision['activation_precision']}",
-        f"  kv_cache_precision: {precision['kv_cache_precision']}",
+        f"  kv_cache_stored_precision: {precision['kv_cache_stored_precision']}",
+        f"  kv_cache_compute_precision: {precision['kv_cache_compute_precision']}",
     ))
     for component, storage in precision["stored_precision_by_component"].items():
         lines.append(f"  {component}: {storage}")

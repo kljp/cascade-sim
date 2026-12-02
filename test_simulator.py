@@ -10,6 +10,7 @@ from pathlib import Path
 
 import cascade_sim as sim
 import gpt_oss as model
+from model_profiles import GPT_OSS, Model
 from run_reporting import create_run_directory
 
 
@@ -135,6 +136,56 @@ class ModelTests(unittest.TestCase):
                            baseline["memory"]["resident_weights_gb"])
         with self.assertRaisesRegex(ValueError, "does not support FP4"):
             sim.simulate(workload, accelerator="h100", compute_precision="fp4")
+
+    def test_packed_kv_prefill_reads_cache_and_bf16_staging(self):
+        packed = Model(GPT_OSS, kv_cache_stored_precision="fp8")
+        stored_bytes = 2 * GPT_OSS.kv_heads * (GPT_OSS.head_dim + 4)
+        staged_bytes = 2 * packed.kv
+        self.assertEqual(packed.kv_cache_write(3).kv_write_bytes, 3 * stored_bytes)
+        self.assertEqual(packed.kv_cache_write(3).activation_bytes, 3 * staged_bytes)
+        for kind, cached in (("full", 128), ("sliding", 127)):
+            work = packed.prefill_attention(1, 128, 131, kind, 64)
+            self.assertEqual(work.kv_read_bytes, cached * stored_bytes + 3 * staged_bytes)
+        staged_only = packed.prefill_attention(1, 0, 3, "full", 64)
+        self.assertEqual(staged_only.kv_read_bytes, 3 * staged_bytes)
+
+    def test_decode_aggregate_with_packed_kv(self):
+        packed = Model(GPT_OSS, kv_cache_stored_precision="mxfp4", kv_cache_compute_precision="fp8")
+        gpu = replace(sim.GPU(), kv_cache_tensor_tflops=17_500)
+        batch, first, steps = 2, 125, 9
+        for kind in ("full", "sliding"):
+            explicit = []
+            for context in range(first, first + steps):
+                slots = min(model.WINDOW, context) if kind == "sliding" else context
+                staged = batch if kind == "sliding" else 0
+                explicit.append(packed.attention(batch, batch * slots, batch * slots, staged))
+            tally, _, _ = sim.decode_attention(batch, first, steps, kind, gpu, packed)
+            self.assertEqual(tally.kv_read_bytes, sum(work.kv_read_bytes for work in explicit))
+            self.assertEqual(tally.vector_ops, sum(work.vector_ops for work in explicit))
+            self.assertAlmostEqual(tally.latency_ms, sum(gpu.cost(work).roofline_s for work in explicit) * 1000)
+
+    def test_kv_precision_changes_capacity_and_attention_rate_independently(self):
+        workload = sim.Workload(1024, 40_000, 8)
+        settings = {"model_name": "qwen3-30b-a3b", "accelerator": "h100"}
+        base, base_rows = sim.simulate(workload, **settings)
+        packed, packed_rows = sim.simulate(workload, **settings, kv_cache_stored_precision="fp8",
+                                          kv_cache_compute_precision="fp8")
+        self.assertEqual(base["status"], "oom")
+        self.assertEqual(packed["status"], "ok")
+        self.assertEqual(base["memory"]["resident_weights_gb"], packed["memory"]["resident_weights_gb"])
+        self.assertEqual(packed["gpu_parameters"]["tensor_tflops"], 989.5)
+        self.assertEqual(packed["gpu_parameters"]["kv_cache_tensor_tflops"], 1979)
+        self.assertEqual(packed["precision"]["kv_cache_stored_precision"], "fp8")
+        self.assertEqual(packed["precision"]["kv_cache_compute_precision"], "fp8")
+        self.assertEqual(packed["precision"]["compute_precision"], "bf16")
+        def decode_op(rows, op):
+            return next(row for row in rows if row["phase"] == "decode" and row["operation"] == op)
+        self.assertEqual(decode_op(base_rows, "moe_gate_up_projection")["tensor_ms"],
+                         decode_op(packed_rows, "moe_gate_up_projection")["tensor_ms"])
+        self.assertAlmostEqual(decode_op(base_rows, "gqa_attention")["tensor_ms"],
+                               2 * decode_op(packed_rows, "gqa_attention")["tensor_ms"])
+        with self.assertRaisesRegex(ValueError, "does not support FP4"):
+            sim.simulate(workload, **settings, kv_cache_compute_precision="fp4")
 
 
 class ReportingTests(unittest.TestCase):

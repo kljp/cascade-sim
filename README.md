@@ -35,14 +35,16 @@ Qwen3 supports the extended YaRN context for long-sequence analysis. The GLM pro
 
 | `--accelerator` | GPU | BF16 / FP8 / FP4 dense TFLOPS | HBM bandwidth / capacity | Power |
 | --- | --- | ---: | --- | ---: |
-| `rubin` (default) | Rubin, CASCADE baseline | 4,000 / 17,500 / 35,000 | 22 TB/s / 288 GB | 2,300 W |
+| `rubin` (default) | Rubin | 4,000 / 17,500 / 35,000 | 22 TB/s / 288 GB | 2,300 W |
 | `blackwell` | Blackwell B200 SXM | 2,250 / 4,500 / 9,000 | 8 TB/s / 180 GB | 1,000 W |
 | `h100` | H100 SXM | 989.5 / 1,979 / unavailable | 3.35 TB/s / 80 GB | 700 W |
 
-Sources: [CASCADE Rubin baseline](https://arxiv.org/html/2611.40808v1) · [NVIDIA HGX](https://www.nvidia.com/en-us/data-center/hgx/) · [HGX B200](https://docs.nvidia.com/reference-architectures/hgx-ai-factory-h100-h200-b200/components) · [Dense B200 rates](https://docs.cloud.google.com/compute/docs/gpus) · [NVIDIA H100](https://www.nvidia.com/en-us/data-center/h100/)
+Sources: [CASCADE paper, Table 2](https://arxiv.org/html/2611.40808v1) · [NVIDIA HGX](https://www.nvidia.com/en-us/data-center/hgx/) · [HGX B200](https://docs.nvidia.com/reference-architectures/hgx-ai-factory-h100-h200-b200/components) · [Dense B200 rates](https://docs.cloud.google.com/compute/docs/gpus) · [NVIDIA H100](https://www.nvidia.com/en-us/data-center/h100/)
 
 - `--stored-precision bf16|fp16|fp8|mxfp4` overrides storage for all weight matrices, including embeddings and the LM head. Biases and normalization parameters retain their native formats. FP8 includes a scale per output channel, and MXFP4 includes a scale per 32 weights.
-- `--compute-precision bf16|fp16|fp8|fp4` selects the dense tensor rate for the GPU. FP16 uses the BF16 rate. FP4 uses the GPU's NVFP4 rate. Precision conversion is estimated as vector work within the affected operation. Activation buffers and the KV cache use BF16.
+- `--compute-precision bf16|fp16|fp8|fp4` sets the default tensor compute precision. FP16 uses the BF16 rate. FP4 uses the GPU's NVFP4 rate where available.
+- `--kv-cache-stored-precision bf16|fp16|fp8|mxfp4` controls persistent K/V capacity and HBM traffic independently of weight storage. It defaults to BF16. FP8 includes one FP32 scale per head vector, and MXFP4 includes one byte per 32 values.
+- `--kv-cache-compute-precision bf16|fp16|fp8|fp4` controls the QK and AV matmuls and defaults to the resolved `--compute-precision`. Precision conversions are estimated as vector work. Staged K/V and other activation buffers remain in BF16. In prefill and sliding-window decode, attention can read newly projected K/V from staging while reading older entries in the cache format.
 
 Use `--help` to list hardware overrides and model options. Useful options include:
 
@@ -96,10 +98,10 @@ python3 -m unittest -v
 
 ## Citation
 
-If you use this simulator in your research, please cite the CASCADE paper. [Cost-Aware cHBM-Array Accelerator for LLM Decoding](https://arxiv.org/abs/2611.40808)
+If you use this code, please cite our [arXiv paper](https://arxiv.org/abs/2611.40808) and [IEEE CAL paper](https://doi.org/10.1109/LCA.2026.3741584).
 
 ```bibtex
-@misc{yoon2026cascade,
+@misc{yoon2026cascade_arxiv,
   title         = {Cost-Aware {cHBM}-Array Accelerator for {LLM} Decoding},
   author        = {Yoon, Daegun and Han, Yunki and Wu, Jinlin and Ahn, Soohong
                    and Kim, Jiwan and Kang, Nameun and Rhee, Myunghyun
@@ -111,5 +113,18 @@ If you use this simulator in your research, please cite the CASCADE paper. [Cost
   archivePrefix = {arXiv},
   primaryClass  = {cs.AR},
   url           = {https://arxiv.org/abs/2611.40808}
+}
+
+@article{yoon2026cascade_cal,
+  title   = {{CASCADE}: A Memory-Centric Chiplet-Array Accelerator for Energy-Efficient {LLM} Decoding},
+  author  = {Yoon, Daegun and Ahn, Soohong and Rhee, Myunghyun and Kim, Jiwan
+             and Han, Yunki and Kang, Mingoo and Kim, Joohyung and Park, Ieryung
+             and Sim, Joonseop and Joo, Youngpyo and Kim, Hoshik},
+  journal = {IEEE Computer Architecture Letters},
+  year    = {2026},
+  volume  = {25},
+  number  = {2},
+  pages   = {448--451},
+  doi     = {10.1109/LCA.2026.3741584}
 }
 ```

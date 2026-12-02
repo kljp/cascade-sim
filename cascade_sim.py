@@ -53,9 +53,12 @@ class GPU:
     hbm_efficiency: float = 1
     launch_us: float = 0
     reserve_gb: float = 2
+    kv_cache_tensor_tflops: float | None = None
 
     def __post_init__(self):
         for name, value in asdict(self).items():
+            if name == "kv_cache_tensor_tflops" and value is None:
+                continue
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
             if value == 0 and name not in ("launch_us", "reserve_gb"):
@@ -64,7 +67,10 @@ class GPU:
                 raise ValueError(f"{name} must be at most 1")
 
     def cost(self, work):
-        tensor = work.tensor_flops / (self.tensor_tflops * self.tensor_efficiency * TERA)
+        rate = self.tensor_tflops
+        if work.operation == "gqa_attention" and self.kv_cache_tensor_tflops is not None:
+            rate = self.kv_cache_tensor_tflops
+        tensor = work.tensor_flops / (rate * self.tensor_efficiency * TERA)
         vector = work.vector_ops / (self.vector_tops * self.vector_efficiency * TERA)
         memory = work.hbm_bytes / (self.hbm_tbps * self.hbm_efficiency * TERA)
         return Cost(tensor, vector, memory)
@@ -81,18 +87,21 @@ class GPUProfile:
     hbm_gb: float
     power_w: float
 
-    def configure(self, precision):
+    def tensor_rate(self, precision):
         rates = {"bf16": self.bf16_tflops, "fp16": self.bf16_tflops,
                  "fp8": self.fp8_tflops, "fp4": self.fp4_tflops}
         rate = rates[precision]
         if rate is None:
             raise ValueError(f"{self.name} does not support {precision.upper()} compute")
+        return rate
+
+    def configure(self, precision):
+        rate = self.tensor_rate(precision)
         return GPU(rate, self.vector_tops, self.hbm_tbps, self.hbm_gb, self.power_w, self.power_w)
 
 
 GPU_PROFILES = {
-    "rubin": GPUProfile("Rubin / CASCADE research baseline with CLI overrides",
-                        4000, 17_500, 35_000, 130, 22, 288, 2300),
+    "rubin": GPUProfile("Rubin", 4000, 17_500, 35_000, 130, 22, 288, 2300),
     "blackwell": GPUProfile("Blackwell B200 SXM", 2250, 4500, 9000, 75, 8, 180, 1000),
     "h100": GPUProfile("H100 SXM 80 GB", 989.5, 1979, None, 67, 3.35, 80, 700),
 }
@@ -242,7 +251,11 @@ def simulate_prefill(workload, gpu, options, model=DEFAULT_MODEL):
                 saved = 0
                 if options.overlap_prefill_kv_write:
                     attn_cost = gpu.cost(attention)
-                    joint = max(attn_cost.compute_s, attn_cost.hbm_s + write_cost.hbm_s)
+                    joint = max(
+                        attn_cost.compute_s,
+                        attn_cost.vector_s + write_cost.vector_s,
+                        attn_cost.hbm_s + write_cost.hbm_s,
+                    )
                     saved = max(0.0, attn_cost.roofline_s + write_cost.roofline_s - joint)
                 tally = table.setdefault((kind, write.operation), Totals())
                 tally.add(write, write_cost, gpu, saved_s=min(saved, write_cost.roofline_s))
@@ -260,9 +273,11 @@ def decode_attention(batch, first_context, steps, kind, gpu, model=DEFAULT_MODEL
     changing_steps = last_slots - first_slots + 1
     slot_sum = (first_slots + last_slots) * changing_steps // 2
     slot_sum += (steps - changing_steps) * last_slots
-    one = model.attention(batch, batch * first_slots, batch * first_slots)
+    staged_slots = batch if kind == "sliding" else 0
+    one = model.attention(batch, batch * first_slots, batch * first_slots, staged_slots)
     start = gpu.cost(one)
-    next_slot = gpu.cost(model.attention(batch, batch * (first_slots + 1), batch * (first_slots + 1)))
+    next_count = batch * (first_slots + 1)
+    next_slot = gpu.cost(model.attention(batch, next_count, next_count, staged_slots))
     compute_delta = next_slot.compute_s - start.compute_s
     hbm_delta = next_slot.hbm_s - start.hbm_s
 
@@ -281,7 +296,7 @@ def decode_attention(batch, first_context, steps, kind, gpu, model=DEFAULT_MODEL
     latency_s += saturated_steps * max(end_compute, end_hbm)
     compute_calls += saturated_steps * (end_compute >= end_hbm)
 
-    work = model.attention(batch * steps, batch * slot_sum, batch * slot_sum)
+    work = model.attention(batch * steps, batch * slot_sum, batch * slot_sum, staged_slots * steps)
     work = replace(work, weight_bytes=one.weight_bytes * steps)
     tally = Totals()
     tally.add_aggregate(work, gpu.cost(work), gpu, steps, latency_s, compute_calls)
@@ -347,8 +362,10 @@ def phase_metrics(tokens, latency_ms, watts):
 
 
 def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b",
-             accelerator="rubin", stored_precision=None, compute_precision=None, gpu_overrides=None):
-    model = Model(MODEL_PROFILES[model_name], stored_precision, compute_precision)
+             accelerator="rubin", stored_precision=None, compute_precision=None,
+             kv_cache_stored_precision="bf16", kv_cache_compute_precision=None, gpu_overrides=None):
+    model = Model(MODEL_PROFILES[model_name], stored_precision, compute_precision,
+                  kv_cache_stored_precision, kv_cache_compute_precision)
     if workload.final_seq_len > model.spec.max_context:
         raise ValueError(f"{model.spec.name} supports up to {model.spec.max_context:,} context tokens")
     profile = GPU_PROFILES[accelerator]
@@ -356,6 +373,11 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
     gpu = preset if gpu is None else gpu
     if gpu_overrides:
         gpu = replace(gpu, **gpu_overrides)
+    kv_rate = profile.tensor_rate(model.kv_cache_compute_precision)
+    if model.kv_cache_compute_precision == model.compute_precision:
+        kv_rate = gpu.tensor_tflops
+    if gpu.kv_cache_tensor_tflops is None:
+        gpu = replace(gpu, kv_cache_tensor_tflops=kv_rate)
     memory = capacity(workload, gpu, options, model)
     status = "oom" if memory["oom_phases"] else "ok"
     prefill = breakdown("prefill", simulate_prefill(workload, gpu, options, model), model)
@@ -450,6 +472,10 @@ def main():
                         help="Override the model's matrix weight storage")
     parser.add_argument("--compute-precision", type=str.lower, choices=COMPUTE_PRECISIONS,
                         help="Override tensor compute precision (default: bf16)")
+    parser.add_argument("--kv-cache-stored-precision", type=str.lower, choices=STORED_PRECISIONS,
+                        default="bf16", help="Weight-independent KV cache storage format (default: bf16)")
+    parser.add_argument("--kv-cache-compute-precision", type=str.lower, choices=COMPUTE_PRECISIONS,
+                        help="Tensor precision for QK and AV matmuls (defaults to --compute-precision)")
     parser.add_argument("--input-seq-len", required=True, type=int, help="Prompt tokens per request")
     parser.add_argument("--final-seq-len", required=True, type=int, help="Prompt plus generated tokens")
     parser.add_argument("--batch-size", required=True, type=int, help="Same-length requests in one batch")
@@ -487,7 +513,10 @@ def main():
         options = Options(args.prefill_chunk_size, args.prefill_query_tile, args.overlap_prefill_kv_write)
         summary, rows = simulate(workload, options=options, model_name=args.model,
                                  accelerator=args.accelerator, stored_precision=args.stored_precision,
-                                 compute_precision=args.compute_precision, gpu_overrides=gpu_overrides)
+                                 compute_precision=args.compute_precision,
+                                 kv_cache_stored_precision=args.kv_cache_stored_precision,
+                                 kv_cache_compute_precision=args.kv_cache_compute_precision,
+                                 gpu_overrides=gpu_overrides)
         directory = create_run_directory(started_at, args.run_name, args.runs_dir, args.out_dir)
         try:
             summary["run"] = {

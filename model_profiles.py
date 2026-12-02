@@ -93,6 +93,8 @@ class Model:
     spec: ModelSpec
     stored_precision: str | None = None
     compute_precision: str | None = None
+    kv_cache_stored_precision: str = "bf16"
+    kv_cache_compute_precision: str | None = None
 
     def __post_init__(self):
         if self.stored_precision is not None and self.stored_precision not in STORED_PRECISIONS:
@@ -101,6 +103,12 @@ class Model:
         if compute not in COMPUTE_PRECISIONS:
             raise ValueError(f"Unsupported compute precision: {compute}")
         object.__setattr__(self, "compute_precision", compute)
+        if self.kv_cache_stored_precision not in STORED_PRECISIONS:
+            raise ValueError(f"Unsupported KV cache stored precision: {self.kv_cache_stored_precision}")
+        kv_compute = compute if self.kv_cache_compute_precision is None else self.kv_cache_compute_precision
+        if kv_compute not in COMPUTE_PRECISIONS:
+            raise ValueError(f"Unsupported KV cache compute precision: {kv_compute}")
+        object.__setattr__(self, "kv_cache_compute_precision", kv_compute)
 
     @property
     def q(self):
@@ -113,6 +121,11 @@ class Model:
     @property
     def qkv(self):
         return self.q + self.kv
+
+    @property
+    def kv_cache_bytes_per_token(self):
+        return matrix_bytes(self.spec.head_dim, 2 * self.spec.kv_heads,
+                            self.kv_cache_stored_precision)
 
     def storage_for(self, component):
         if self.stored_precision is not None:
@@ -136,7 +149,9 @@ class Model:
             "stored_precision_by_component": storage,
             "compute_precision": self.compute_precision,
             "activation_precision": "bf16",
-            "kv_cache_precision": "bf16",
+            "kv_cache_precision": self.kv_cache_stored_precision,
+            "kv_cache_stored_precision": self.kv_cache_stored_precision,
+            "kv_cache_compute_precision": self.kv_cache_compute_precision,
         }
 
     def linear_bytes(self, inputs, outputs, component, bias=False):
@@ -169,7 +184,7 @@ class Model:
     def cache_bytes(self, batch, context):
         spec = self.spec
         slots = sum(min(context, spec.window) if layer == "sliding" else context for layer in spec.layers)
-        return batch * slots * self.kv * BF16
+        return batch * slots * self.kv_cache_bytes_per_token
 
     def workspace_bytes(self, rows, batch):
         spec = self.spec
@@ -227,22 +242,34 @@ class Model:
         return operations
 
     def kv_cache_write(self, rows):
-        size = rows * self.kv * BF16
-        return Work("kv_cache_write", activation_bytes=size, kv_write_bytes=size)
+        elements = rows * self.kv
+        return Work(
+            "kv_cache_write",
+            vector_ops=elements * (self.kv_cache_stored_precision != "bf16"),
+            activation_bytes=elements * BF16,
+            kv_write_bytes=rows * self.kv_cache_bytes_per_token,
+        )
 
     def prefill_attention(self, batch, past, end, kind, query_tile):
         window = self.spec.window if kind == "sliding" else None
         pairs = causal_pairs(end, window) - causal_pairs(past, window)
         slots = 0
+        staged_slots = 0
         for start in range(past, end, query_tile):
             stop = min(start + query_tile, end)
             first_key = max(0, start + 1 - window) if window is not None else 0
             slots += stop - first_key
-        return self.attention(batch * (end - past), batch * pairs, batch * slots)
+            staged_slots += stop - max(past, first_key)
+        return self.attention(batch * (end - past), batch * pairs, batch * slots, batch * staged_slots)
 
-    def attention(self, rows, pairs, kv_slots):
+    def attention(self, rows, pairs, kv_slots, staged_kv_slots=0):
         spec = self.spec
-        input_conversion = (self.q * rows + self.kv * kv_slots) * (self.compute_precision != "bf16")
+        cached_slots = kv_slots - staged_kv_slots
+        compute = self.kv_cache_compute_precision
+        input_conversion = (
+            (self.q * rows + self.kv * staged_kv_slots) * (compute != "bf16")
+            + self.kv * cached_slots * (compute != self.kv_cache_stored_precision)
+        )
         return Work(
             "gqa_attention",
             tensor_flops=4 * self.q * pairs,
@@ -250,7 +277,8 @@ class Model:
                         + self.q * rows + input_conversion),
             weight_bytes=spec.q_heads * BF16 * spec.attention_sinks,
             activation_bytes=2 * self.q * BF16 * rows,
-            kv_read_bytes=self.kv * BF16 * kv_slots,
+            kv_read_bytes=(cached_slots * self.kv_cache_bytes_per_token
+                           + staged_kv_slots * self.kv * BF16),
         )
 
     def expected_active_experts(self, rows):
