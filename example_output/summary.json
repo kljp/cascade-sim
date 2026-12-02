@@ -19,7 +19,7 @@
     "kv_cache_stored_precision": "bf16",
     "kv_cache_compute_precision": "bf16"
   },
-  "expert_routing": "expected",
+  "expert_routing": "max-distinct",
   "workload": {
     "input_seq_len": 1024,
     "final_seq_len": 25000,
@@ -69,21 +69,21 @@
   },
   "decode": {
     "tokens": 767200,
-    "latency_ms": 180236.45348478417,
-    "tokens_per_second": 4256.6305825850495,
+    "latency_ms": 270749.31567141955,
+    "tokens_per_second": 2833.6175036950835,
     "power_w": 2300,
-    "energy_j": 414543.8430150036,
-    "tokens_per_joule": 1.8507089489500215,
+    "energy_j": 622723.4260442649,
+    "tokens_per_joule": 1.2320076103022102,
     "steps": 23975,
-    "mean_tpot_ms": 7.517683148479006,
-    "first_step_ms": 6.874935849569859,
-    "last_step_ms": 8.160430447388153
+    "mean_tpot_ms": 11.292985012363694,
+    "first_step_ms": 10.650237713454546,
+    "last_step_ms": 11.93573231127284
   },
   "end_to_end": {
-    "latency_ms": 180324.58547302816,
-    "energy_j": 414746.54658796475,
+    "latency_ms": 270837.4476596635,
+    "energy_j": 622926.1296172261,
     "generated_tokens": 767232,
-    "generated_tokens_per_second": 4254.727651181862,
-    "generated_tokens_per_joule": 1.849881587470375
+    "generated_tokens_per_second": 2832.8135810972117,
+    "generated_tokens_per_joule": 1.231658078737918
   }
 }
