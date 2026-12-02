@@ -9,12 +9,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from cascade_attention import ATTENTION_OPTIONS
+from cascade_gemm import GEMM_OPTIONS
 from cascade_sim import (CASCADE_NETWORK_OPTIONS, RUBIN_NETWORK_OPTIONS, UNSUPPORTED_CONFIGURATION_EXIT,
                          Workload, write_csv)
 from run_reporting import comparison_rows, create_run_directory, format_comparison, run_name
 
 SIMULATOR = Path(__file__).with_name("cascade_sim.py").resolve()
-WORKLOAD_OPTIONS = ("input-seq-len", "final-seq-len", "batch-size")
+WORKLOAD_OPTIONS = ("input-seq-len", "final-seq-len", "batch-size", "context-length")
 RESERVED_OPTIONS = {"out-dir", "runs-dir", "run-name", "output-format", "help", "gpu"}
 
 
@@ -41,9 +42,9 @@ def load_cases(path):
     if not isinstance(config, dict) or set(config) != {"common", "cases"}:
         raise ValueError("Comparison configuration must contain common and cases objects")
     common, cases = config["common"], config["cases"]
-    if not isinstance(common, dict) or any(type(common.get(key)) is not int for key in WORKLOAD_OPTIONS):
-        raise ValueError("common must specify integer input-seq-len, final-seq-len, and batch-size")
-    Workload(*(common[key] for key in WORKLOAD_OPTIONS))
+    if not isinstance(common, dict):
+        raise ValueError("common must be an object")
+    comparison_workload(common)
     if "accelerator" in common:
         raise ValueError("Set accelerator in each named case")
     if not isinstance(cases, dict) or len(cases) < 2:
@@ -61,10 +62,19 @@ def load_cases(path):
         accelerator = options["accelerator"].lower()
         multi_rubin = accelerator == "rubin" and options.get("devices", common.get("devices", 1)) not in (None, 1)
         inherited = {key: value for key, value in common.items()
-                     if (accelerator == "cascade" or key not in (*CASCADE_NETWORK_OPTIONS, *ATTENTION_OPTIONS))
+                     if (accelerator == "cascade" or key not in (*CASCADE_NETWORK_OPTIONS, *ATTENTION_OPTIONS,
+                                                                 *GEMM_OPTIONS))
                      and (multi_rubin or key not in RUBIN_NETWORK_OPTIONS)}
         commands[name] = (accelerator, cli_arguments({**inherited, **options}))
     return config, commands
+
+
+def comparison_workload(common):
+    fixed = common.get("context-length") is not None
+    required = ("context-length", "batch-size") if fixed else WORKLOAD_OPTIONS[:3]
+    if any(type(common.get(key)) is not int for key in required):
+        raise ValueError(f"common must specify integer {', '.join(required)}")
+    return Workload(*(common.get(key) for key in WORKLOAD_OPTIONS))
 
 
 def run_case(name, accelerator, arguments, directory):
@@ -123,7 +133,7 @@ def main():
         report = {
             "run": {"id": directory.name, "name": args.run_name, "started_at_utc": started.isoformat(),
                     "output_directory": str(directory), "plots": True},
-            "workload": {key.replace("-", "_"): common[key] for key in WORKLOAD_OPTIONS},
+            "workload": comparison_workload(common).report(),
             "comparison": rows, "cases": reports, "config": config,
         }
         serialized = json.dumps(report, indent=2, allow_nan=False)

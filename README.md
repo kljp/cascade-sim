@@ -27,13 +27,21 @@ python3 cascade_sim.py \
   --output-format text
 ```
 
-| Required argument | Meaning |
+| Generation run argument | Meaning |
 | --- | --- |
 | `--input-seq-len` | Prompt tokens per request |
 | `--final-seq-len` | Prompt plus generated tokens per request, up to 131,072 |
 | `--batch-size` | Number of equal-length requests in the batch |
 
 `--prefill off` is the default. Decode starts with the prompt KV cache and the first generated token available. Add `--prefill on` to include prefill on a dedicated Rubin GPU, the PCIe KV handoff, and end-to-end metrics. The selected accelerator always performs decode.
+
+### Measure one decode step
+
+```bash
+python3 cascade_sim.py --model gpt-oss-120b --batch-size 32 --context-length 25000 --output-format text
+```
+
+`--context-length N` sets the number of cached tokens per request before the step. Full attention attends to up to `N + 1` tokens after the current token's KV append. This mode ignores `--input-seq-len` and `--final-seq-len` and forces prefill off. It measures from a cold pipeline through the last microbatch and reports batch size divided by that one-step latency. Use `context-length` under `common` in a comparison configuration to apply the same measurement to every case.
 
 ### Models, accelerators, and precision
 
@@ -86,7 +94,7 @@ Each run saves its own results under `results/<UTC-timestamp>_<run-name>/`. Omit
 | `parallelism_candidates.csv` | CASCADE's four mode results and selected mode |
 | `cascade_stages.csv` | CASCADE stage busy and idle time, collective and boundary service time, peak local HBM, and weight dequantization SIMD time |
 
-Decode throughput counts generated tokens after the first token. With prefill enabled, its throughput counts input tokens across the batch and end-to-end throughput counts all generated tokens. Tokens/J uses the configured phase power. The [example reports](example_output/) show a decode-only Rubin run and a summary with prefill overlap enabled.
+In generation runs, decode throughput counts generated tokens after the first token. With prefill enabled, its throughput counts input tokens across the batch and end-to-end throughput counts all generated tokens. Tokens/J uses the configured phase power. The [example reports](example_output/) show a decode-only Rubin run and a summary with prefill overlap enabled.
 
 If the estimated peak exceeds HBM capacity, the run completes with `status: "oom"`. The report lists the affected phases and the capacity shortfall. CSVs mark the run as OOM, and SVGs label performance as estimates assuming sufficient HBM.
 
@@ -126,6 +134,18 @@ The FP32 SIMD arithmetic peak is 256 GFLOPS per chiplet. The other SIMD rates an
 
 The operation and layer CSVs report service times for KV reads, QK, softmax, AV, SIMD updates, local merges, and normalization. The `tensor_ms` column includes score-wise softmax. The `tensor_flops` column counts matmul FLOPs. GQA `latency_ms` includes the tile schedule and can be shorter than the sum of resource service times. The candidate CSVs compare each mode's last-step full-attention latency and largest resource service demand on its largest microbatch. This local attention estimate covers a single layer. Whole-decode latency also includes other operations, collectives, and pipeline bubbles.
 
+### CASCADE GEMM tiles
+
+CASCADE decode uses `--gemm-tile-m 16 --gemm-tile-n 64 --gemm-tile-k 64` by default. M controls weight reloads across token tiles. N controls activation reloads across column tiles on each PE. K controls the size of the loaded reduction tile and contributes to the analytical fill and drain costs. Partial tiles use their actual dimensions. The model checks that double-buffered BF16 operands and an FP32 accumulator fit the PE scratchpad. Each output tile is accumulated over K in the scratchpad and stored once.
+
+For grouped MoE GEMMs, the model applies the M tile to each expert's token count. Expected routing uses the per-expert binomial distribution. Maximum-distinct routing distributes the assignments evenly among the maximum number of active experts. Reloads add to the operation's HBM traffic and any applicable weight conversion. Resident weight capacity is calculated from the stored shard.
+
+### PP stage boundaries
+
+An activation is relayed to the next stage and broadcast to its TP ranks along the physical links. The schedule reserves directed D2D or PCIe hops and endpoint DMA for reads and writes. A microbatch starts at the later of its arrival and the receiving stage's availability. Endpoint DMA uses one PE's share of the chiplet HBM rate. Its reservations share a calendar with other messages at the same endpoint. The stage-level timing approximates contention with PE memory traffic and intra-stage collectives.
+
+The DSE and single-run reports include the sum of isolated boundary service times and the change in decode makespan when forward boundary transfers are set to zero. Token feedback follows the same policy in both schedules. `cascade_stages.csv` also reports each stage's endpoint DMA service and waits for incoming transfers. Stage-local wait times can overlap elsewhere in the pipeline.
+
 ### Package size
 
 Use `--chiplets N` on `cascade_sim.py` or `cascade_dse.py` to size one CASCADE package. The default is 16, and `N` must be a positive multiple of four. The simulator arranges the `N/4` groups in a rectangular grid using the closest pair of factors. For example, 36 chiplets form a 6x6 chiplet grid with nine 2x2 groups.
@@ -156,7 +176,9 @@ Run a design space exploration across three models, six batch sizes (1, 2, 4, 8,
 python3 cascade_dse.py --chiplets 16
 ```
 
-The sweep defaults to BF16, probabilistic expert routing, and 1,024 prompt tokens. It evaluates four parallelism modes per workload and reports the fastest feasible mode. It prints all 72 results and saves `dse_summary.json`, `dse_results.csv` (288 candidate rows), and `parallelism_dse.svg`. The chart uses average TPS over the full decode interval and shows OOM candidates as gaps. The raw data also includes last-step TPS. Pass `--expert-routing max-distinct` to use maximum-distinct routing or `--precision original` to use the models' original storage formats.
+The sweep defaults to BF16, 1,024 prompt tokens, and both the `expected` and `max-distinct` routing policies. Both policies are reported side by side in the terminal and shown in the SVG. The full grid contains 144 workload-policy results and 576 candidate rows across four parallelism modes. Outputs are `dse_summary.json`, `dse_results.csv`, and `parallelism_dse.svg`. The chart uses mean TPS over the full decode interval and shows OOM candidates as gaps. To sweep one policy, pass `--expert-routing expected` or `--expert-routing max-distinct`. Use `--precision original` for the models' original storage formats.
+
+Pass `--context-length N` to replace the final-length grid with one cached context and compare isolated decode-step latency under both policies. Attention and GEMM tile flags apply to both forms of the sweep.
 
 ## Multi-device systems
 
@@ -203,7 +225,7 @@ CASCADE analytically estimates critical-rank operation costs and schedules stage
 - [`model_profiles.py`](model_profiles.py) defines the model architectures, operations, precision, and memory traffic.
 - [`run_reporting.py`](run_reporting.py) handles run naming and terminal reports. [`run_plots.py`](run_plots.py) generates the optional SVGs.
 - [`cascade_backend.py`](cascade_backend.py) models rank work and pipelines. [`cascade_topology.py`](cascade_topology.py) defines physical D2D links.
-- [`cascade_attention.py`](cascade_attention.py) models the CASCADE attention tile pipeline and SIMD state updates.
+- [`cascade_attention.py`](cascade_attention.py) models the CASCADE attention tile pipeline and SIMD state updates. [`cascade_gemm.py`](cascade_gemm.py) prices GEMM tile traffic and startup and drain costs.
 - [`rubin_backend.py`](rubin_backend.py) defines Rubin's TP partition and NVLink collective costs.
 - [`test_simulator.py`](test_simulator.py) and [`test_cascade.py`](test_cascade.py) check timing, capacity, and report accounting.
 

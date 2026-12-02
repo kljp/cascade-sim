@@ -13,6 +13,7 @@ from pathlib import Path
 from cascade_attention import (ATTENTION_OPTIONS, ATTENTION_SERVICE_FIELDS, AttentionOptions,
                                add_attention_arguments, attention_from_arguments)
 from cascade_backend import DEFAULT_D2D_HOP_NS, DEFAULT_PCIE_HOP_NS, Network, evaluate, operation_rows
+from cascade_gemm import GEMM_OPTIONS, GemmTile, add_gemm_arguments, gemm_from_arguments
 from cascade_topology import DEFAULT_CHIPLET_COUNT, package_topology
 from model_profiles import (COMPUTE_PRECISIONS, DEFAULT_EXPERT_ROUTING, DEFAULT_MODEL, EXPERT_ROUTING_MODES,
                             MODEL_PROFILES, STORED_PRECISIONS, Model)
@@ -34,23 +35,49 @@ class UnsupportedPrecisionError(ValueError):
 
 @dataclass(frozen=True)
 class Workload:
-    input_seq_len: int
-    final_seq_len: int
+    input_seq_len: int | None
+    final_seq_len: int | None
     batch_size: int
+    context_length: int | None = None
 
     def __post_init__(self):
-        if not 1 <= self.input_seq_len <= self.final_seq_len <= MAX_CONTEXT:
-            raise ValueError(f"Require 1 <= input length <= final length <= {MAX_CONTEXT}")
         if self.batch_size < 1:
             raise ValueError("Batch size must be positive")
+        if self.context_length is not None:
+            if type(self.context_length) is not int or not 0 <= self.context_length < MAX_CONTEXT:
+                raise ValueError(f"Require 0 <= context length < {MAX_CONTEXT} for one decode step")
+            object.__setattr__(self, "input_seq_len", None)
+            object.__setattr__(self, "final_seq_len", None)
+        elif (self.input_seq_len is None or self.final_seq_len is None
+              or not 1 <= self.input_seq_len <= self.final_seq_len <= MAX_CONTEXT):
+            raise ValueError(f"Require 1 <= input length <= final length <= {MAX_CONTEXT}")
 
     @property
     def generated_per_request(self):
-        return self.final_seq_len - self.input_seq_len
+        return 1 if self.context_length is not None else self.final_seq_len - self.input_seq_len
 
     @property
     def decode_steps(self):
-        return max(0, self.generated_per_request - 1)
+        return 1 if self.context_length is not None else max(0, self.generated_per_request - 1)
+
+    @property
+    def cached_context(self):
+        return self.input_seq_len if self.context_length is None else self.context_length
+
+    @property
+    def decode_contexts(self):
+        start = self.cached_context + 1
+        return range(start, start + self.decode_steps)
+
+    @property
+    def final_cache_context(self):
+        return self.cached_context + self.decode_steps
+
+    def report(self):
+        if self.context_length is not None:
+            return {"context_length": self.context_length, "batch_size": self.batch_size}
+        return {"input_seq_len": self.input_seq_len, "final_seq_len": self.final_seq_len,
+                "batch_size": self.batch_size}
 
 
 @dataclass(frozen=True)
@@ -261,7 +288,7 @@ def decode_capacity(workload, gpu, model):
     batch = workload.batch_size
     weights = model.weight_bytes()
     reserve = gpu.reserve_gb * GB
-    context = workload.input_seq_len + workload.decode_steps
+    context = workload.final_cache_context
     final_kv = model.cache_bytes(batch, context)
     decode_peak = (final_kv + model.workspace_bytes(batch, batch) + weights + reserve) / GB if workload.decode_steps else None
     shortfall = max(0, (decode_peak or 0) - gpu.hbm_gb)
@@ -375,7 +402,7 @@ def simulate_decode(workload, gpu, model=DEFAULT_MODEL, tp=None):
         record(table, kind, before, gpu, steps)
         if kind != "sliding":
             record(table, kind, [write], gpu, steps)
-        attn, first_s, last_s = decode_attention(batch, workload.input_seq_len + 1, steps, kind, gpu, model)
+        attn, first_s, last_s = decode_attention(batch, workload.decode_contexts.start, steps, kind, gpu, model)
         table[kind, "gqa_attention"] = attn
         if kind == "sliding":
             record(table, kind, [write], gpu, steps)
@@ -474,14 +501,16 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
              kv_cache_stored_precision=None, kv_cache_compute_precision=None, gpu_overrides=None,
              precision=None, expert_routing=DEFAULT_EXPERT_ROUTING, cascade_network=Network(), devices=1,
              nvlink_gbps=DEFAULT_NVLINK_GBPS, nvlink_hop_ns=DEFAULT_NVLINK_HOP_NS, prefill=False,
-             attention_options=AttentionOptions()):
+             attention_options=AttentionOptions(), gemm_tile=GemmTile()):
     if type(devices) is not int or devices < 1:
         raise ValueError("Device count must be a positive integer")
     if devices > 1 and accelerator not in ("rubin", "cascade"):
         raise ValueError("Multi-device simulation supports Rubin and CASCADE")
     model = resolve_model(model_name, precision, stored_precision, compute_precision,
                           kv_cache_stored_precision, kv_cache_compute_precision, expert_routing)
-    if workload.final_seq_len > model.spec.max_context:
+    prefill = prefill and workload.context_length is None
+    limit = workload.final_seq_len if workload.context_length is None else workload.final_cache_context
+    if limit > model.spec.max_context:
         raise ValueError(f"{model.spec.name} supports up to {model.spec.max_context:,} context tokens")
     cascade = accelerator == "cascade"
     if cascade:
@@ -510,7 +539,7 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
     decode_power = gpu.decode_power_w * devices
     if cascade:
         candidates, chosen = evaluate(model, workload, gpu, cascade_network, include_handoff=prefill,
-                                       attention_options=attention_options)
+                                       attention_options=attention_options, gemm_tile=gemm_tile)
         best = chosen[0] if chosen else None
         memory = cascade_memory(gpu, best, chiplet_count, devices)
         unsupported = bool(steps and best is None)
@@ -526,6 +555,7 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
             "parallelism_candidates": candidates,
             "cascade_network": cascade_network.report(),
             "cascade_attention": attention_options.report(gpu),
+            "cascade_gemm_tile": gemm_tile.report(),
             "package_parameters": {
                 "chiplets": chiplet_count, "tensor_tflops": gpu.tensor_tflops * chiplet_count,
                 "kv_cache_tensor_tflops": gpu.kv_cache_tensor_tflops * chiplet_count,
@@ -621,7 +651,8 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
             stored_precision, compute_precision, kv_cache_stored_precision, kv_cache_compute_precision))
             else "bf16"), **model.precision_report()},
         "expert_routing": expert_routing,
-        "workload": asdict(workload),
+        "workload": workload.report(),
+        **({"timing_mode": "isolated_decode_step"} if workload.context_length is not None else {}),
         "gpu_parameters": gpu_parameters,
         "model_options": asdict(options),
         "memory": memory,
@@ -743,8 +774,10 @@ def main():
                         help="Weight-independent KV cache storage format (default: bf16)")
     parser.add_argument("--kv-cache-compute-precision", type=str.lower, choices=COMPUTE_PRECISIONS,
                         help="Tensor precision for QK and AV matmuls (defaults to --compute-precision)")
-    parser.add_argument("--input-seq-len", required=True, type=int, help="Prompt tokens per request")
-    parser.add_argument("--final-seq-len", required=True, type=int, help="Prompt plus generated tokens")
+    parser.add_argument("--input-seq-len", type=int, help="Prompt tokens per request for a generation run")
+    parser.add_argument("--final-seq-len", type=int, help="Prompt plus generated tokens for a generation run")
+    parser.add_argument("--context-length", type=int,
+                        help="Cached tokens before one isolated decode step; disables prefill")
     parser.add_argument("--batch-size", required=True, type=int, help="Same-length requests in one batch")
     output = parser.add_argument_group("run reports")
     location = output.add_mutually_exclusive_group()
@@ -761,6 +794,7 @@ def main():
     settings.add_argument("--overlap-prefill-kv-write", action="store_true")
     add_network_arguments(parser)
     add_attention_arguments(parser)
+    add_gemm_arguments(parser)
     nvlink = parser.add_argument_group("Rubin NVLink")
     nvlink.add_argument("--nvlink-gbps", type=float, help="GB/s per GPU per direction (default: 1800)")
     nvlink.add_argument("--nvlink-hop-ns", type=float,
@@ -774,7 +808,7 @@ def main():
         parser.error("Specify one --accelerator. Use compare.py to evaluate multiple configurations.")
     accelerator = accelerators[0]
     if accelerator != "cascade":
-        cascade_options = [f"--{key}" for key in (*CASCADE_NETWORK_OPTIONS, *ATTENTION_OPTIONS)
+        cascade_options = [f"--{key}" for key in (*CASCADE_NETWORK_OPTIONS, *ATTENTION_OPTIONS, *GEMM_OPTIONS)
                            if getattr(args, key.replace("-", "_")) is not None]
         if cascade_options:
             parser.error(f"CASCADE-only options: {', '.join(cascade_options)}")
@@ -793,7 +827,7 @@ def main():
                         "--plots requires Matplotlib. Install dependencies with python3 -m pip install -r requirements.txt."
                     ) from error
                 raise
-        workload = Workload(args.input_seq_len, args.final_seq_len, args.batch_size)
+        workload = Workload(args.input_seq_len, args.final_seq_len, args.batch_size, args.context_length)
         gpu_overrides = {field: getattr(args, field) for field in asdict(GPU())
                          if getattr(args, field) is not None}
         options = Options(args.prefill_chunk_size, args.prefill_query_tile, args.overlap_prefill_kv_write)
@@ -805,7 +839,8 @@ def main():
             precision=args.precision, expert_routing=args.expert_routing, cascade_network=network_from_arguments(args),
             devices=args.devices, nvlink_gbps=DEFAULT_NVLINK_GBPS if args.nvlink_gbps is None else args.nvlink_gbps,
             nvlink_hop_ns=DEFAULT_NVLINK_HOP_NS if args.nvlink_hop_ns is None else args.nvlink_hop_ns,
-            prefill=args.prefill == "on", attention_options=attention_from_arguments(args))
+            prefill=args.prefill == "on", attention_options=attention_from_arguments(args),
+            gemm_tile=gemm_from_arguments(args))
         directory = create_run_directory(started_at, args.run_name, args.runs_dir, args.out_dir)
         try:
             summary["run"] = {

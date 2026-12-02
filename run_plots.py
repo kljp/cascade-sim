@@ -151,15 +151,19 @@ DSE_COLORS = {"tp": "#2563eb", "pp": "#c16612", "tp+cp": "#087e78", "tp+pp": "#8
 
 
 def write_dse_plot(directory, results, modes):
-    models = tuple(dict.fromkeys(row["model"] for row in results))
-    lengths = tuple(dict.fromkeys(row["final_seq_len"] for row in results))
-    figure = Figure(figsize=(3.6 * len(lengths), 3.0 * len(models) + .8), layout="constrained")
-    figure.suptitle("CASCADE parallelism DSE | Final sequence length")
-    axes = figure.subplots(len(models), len(lengths), squeeze=False, sharey="row")
-    for r, model in enumerate(models):
+    groups = tuple(dict.fromkeys((row["model"], row["expert_routing"]) for row in results))
+    length_key = "context_length" if "context_length" in results[0] else "final_seq_len"
+    lengths = tuple(dict.fromkeys(row[length_key] for row in results))
+    fixed = length_key == "context_length"
+    figure = Figure(figsize=(max(5, 3.6 * len(lengths)), 3.0 * len(groups) + .8), layout="constrained")
+    measure = "One isolated decode step" if fixed else "Final sequence length"
+    figure.suptitle(f"CASCADE parallelism DSE | {measure}")
+    axes = figure.subplots(len(groups), len(lengths), squeeze=False, sharey="row")
+    for r, (model, policy) in enumerate(groups):
         for c, length in enumerate(lengths):
             axis = axes[r, c]
-            points = [row for row in results if row["model"] == model and row["final_seq_len"] == length]
+            points = [row for row in results if row["model"] == model and row[length_key] == length
+                      and row["expert_routing"] == policy]
             batches = [row["batch_size"] for row in points]
             for mode in modes:
                 candidates = [next(k for k in row["candidates"] if k["parallelism"] == mode) for row in points]
@@ -177,10 +181,10 @@ def write_dse_plot(directory, results, modes):
             axis.set_ylim(bottom=0)
             axis.grid(alpha=.22)
             if r == 0:
-                axis.set_title(f"{length:,} tokens")
+                axis.set_title(f"{length:,} cached tokens" if fixed else f"{length:,} tokens")
             if c == 0:
-                axis.set_ylabel(f"{model}\nDecode tokens/s")
-            if r == len(models)-1:
+                axis.set_ylabel(f"{model} ({policy})\nDecode tokens/s")
+            if r == len(groups)-1:
                 axis.set_xlabel("Batch size")
     handles, labels = axes[0, 0].get_legend_handles_labels()
     axes[-1, -1].legend(handles, labels, loc="upper right", fontsize=7, framealpha=.88)

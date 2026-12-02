@@ -7,9 +7,10 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 
 from cascade_attention import (ATTENTION_SERVICE_FIELDS, Attention, AttentionOptions, Service,
-                               merge_work, normalization_work, vector_times)
+                               PES_PER_CHIPLET, merge_work, normalization_work, vector_times)
+from cascade_gemm import GemmTile, gemm_seconds, gemm_work, routed_row_counts
 from cascade_topology import DEFAULT_TOPOLOGY, Topology, ring_edges
-from model_profiles import BF16, INT32, PRECISION_BITS, Work
+from model_profiles import BF16, INT32, Work
 
 MODES = ("tp", "pp", "tp+cp", "tp+pp")
 GB = 10**9
@@ -19,6 +20,8 @@ DEFAULT_PCIE_HOP_NS = 1500
 ATTENTION_METRICS = {f"last_full_attention_{key}_us": None for key in ATTENTION_SERVICE_FIELDS}
 ATTENTION_METRICS.update(last_full_attention_latency_us=None, last_full_attention_bottleneck=None,
                          last_full_attention_kv_read_bytes=None, attention_peak_sram_bytes_per_pe=None)
+BOUNDARY_METRICS = dict(pp_boundary_service_ms=None, pp_boundary_exposed_ms=None,
+                        decode_latency_without_pp_boundaries_ms=None)
 
 
 @dataclass(frozen=True)
@@ -214,7 +217,7 @@ def transfer(name, seconds, chip, reduction_ops=0):
 class Shard:
     """Work for the slowest rank of a stage, plus rank-specific weights and KV placement."""
 
-    def __init__(self, model, chip, net, group, cp, batch, attention_options=AttentionOptions()):
+    def __init__(self, model, chip, net, group, cp, batch, attention_options=AttentionOptions(), gemm_tile=GemmTile()):
         self.model, self.chip, self.net, self.group, self.cp, self.batch = model, chip, net, group, cp, batch
         self.tp = len(group)
         self.q = model.q // self.tp
@@ -222,24 +225,31 @@ class Shard:
         self.kv = 2 * self.kv_heads * model.spec.head_dim
         self.kv_bytes = self.kv_heads * model.kv_cache_bytes_per_token // model.spec.kv_heads
         self.attention_options = attention_options
+        self.gemm_tile = gemm_tile
 
-    def project(self, name, rows, inputs, outputs, component, bias=False, matrices=1):
+    def project(self, name, rows, inputs, outputs, component, bias=False, matrices=1, expert_rows=None):
         work = self.model.projection(name, rows, inputs, outputs, component, bias, matrices)
+        work, dq = gemm_work(self.model, self.gemm_tile, work, rows, inputs, outputs,
+                             component, matrices, expert_rows)
         storage = self.model.storage_for(component)
-        compute = self.model.compute_precision
-        dq = matrices * inputs * outputs * (PRECISION_BITS[storage] < PRECISION_BITS[compute])
-        return kernel(self.chip, work, dq)
+        op = kernel(self.chip, work, dq)
+        duration = gemm_seconds(self.chip, self.gemm_tile, self.chip.cost(work), work,
+                                rows, inputs, outputs, storage, expert_rows)
+        return replace(op, seconds=duration + op.launch_s)
 
     def ffn(self, prefix, rows, width, component, matrices=1, bias=False):
         local = split_width(width, self.tp, self.model.storage_for(component))
         h = self.model.spec.hidden
         activation = Work(f"{prefix}_swiglu", vector_ops=self.model.spec.swiglu_ops * rows * local,
                           activation_bytes=3 * rows * local * BF16)
+        spec = self.model.spec
+        expert_rows = (routed_row_counts(self.batch, spec.experts, spec.top_k, self.model.expert_routing)
+                       if component == "routed_experts" else None)
         return [
-            self.project(f"{prefix}_gate_up_projection", rows, h, 2 * local, component, bias, matrices),
+            self.project(f"{prefix}_gate_up_projection", rows, h, 2 * local, component, bias, matrices, expert_rows),
             kernel(self.chip, activation),
             self.project(f"{prefix}_down_projection", rows, local, h, component,
-                         bias and self.tp == 1, matrices),
+                         bias and self.tp == 1, matrices, expert_rows),
         ]
 
     def add_bias(self, name, rows, width, matrices=1):
@@ -431,6 +441,59 @@ def pipeline_paths(stages, net):
     return tuple(paths[:-1]), paths[-1]
 
 
+def boundary_sends(path, receivers, net):
+    """Relay to the receiving chiplet, then fan out on that TP group's physical links."""
+    root = path[-1][1]
+    sends = [(-1, path)]
+    parents = {root: 0}
+    queue = [root]
+    remaining = set(receivers) - {root}
+    nodes = len(net.topology.chiplets)
+    offset = net.device(root) * nodes
+    for source in queue:
+        for local in net.topology.neighbors[source % nodes]:
+            target = offset + local
+            if target not in remaining:
+                continue
+            parents[target] = len(sends)
+            sends.append((parents[source], ((source, target),)))
+            queue.append(target)
+            remaining.remove(target)
+    if remaining:
+        raise ValueError("Pipeline stage broadcast requires a connected TP group")
+    return tuple(sends)
+
+
+@dataclass(frozen=True)
+class BoundaryTransfer:
+    sends: tuple
+
+    def schedule(self, ready, link_free, shared):
+        if len(self.sends) == 1:
+            return schedule_transfer(ready, self.sends[0][1], link_free, shared)
+        completions = []
+        for parent, hops in self.sends:
+            start = ready if parent == -1 else completions[parent]
+            completions.append(schedule_transfer(start, hops, link_free, shared))
+        return max(completions, default=ready)
+
+    def resources(self):
+        return (link for _, hops in self.sends for link, _ in hops)
+
+    def service(self):
+        shared = {link: [] for link, count in Counter(self.resources()).items() if count > 1}
+        return self.schedule(0.0, {}, shared)
+
+
+def boundary_transfer(sends, size, chip, net):
+    # Self edges represent the explicitly scheduled endpoint DMA resource.
+    endpoint_s = size * PES_PER_CHIPLET / (chip.hbm_tbps * chip.hbm_efficiency * 1e12)
+    return BoundaryTransfer(tuple((parent, (((path[0][0], path[0][0]), endpoint_s),
+                                           *net.transfer_path(path, size),
+                                           ((path[-1][1], path[-1][1]), endpoint_s)))
+                                  for parent, path in sends))
+
+
 def schedule_transfer(start, hops, link_free, shared):
     for link, hop_s in hops:
         if link not in shared:
@@ -451,7 +514,8 @@ def schedule_transfer(start, hops, link_free, shared):
     return start
 
 
-def pipeline_schedule(profiles, transfers, first, end, cp, window):
+def pipeline_schedule(profiles, transfers, first, end, cp, window, *, include_boundaries=True,
+                      boundary_wait=None):
     """Schedule whole-stage tasks of each autoregressive micro-batch in FIFO order."""
     if first >= end:
         return (0.0, None, None, [0.0] * len(profiles[0][0]))
@@ -459,8 +523,12 @@ def pipeline_schedule(profiles, transfers, first, end, cp, window):
     busy = [0.0] * stages
     stage_free = [0.0] * stages
     link_free = {}
+    transfers = [(tuple(path if isinstance(path, BoundaryTransfer) else BoundaryTransfer(((-1, path),))
+                        for path in relay), feedback) for relay, feedback in transfers]
     forward, feedback_path = transfers[0]
-    uses = Counter(link for path in (*forward, feedback_path) for link, _ in path)
+    uses = Counter(link for link, _ in feedback_path)
+    if include_boundaries:
+        uses.update(link for transfer_ in forward for link in transfer_.resources())
     shared = {link: [] for link, count in uses.items() if count > 1}
     ready = [0.0] * len(profiles)
     first_done = None
@@ -481,12 +549,15 @@ def pipeline_schedule(profiles, transfers, first, end, cp, window):
             a, b = attention_times[attn]
             arrival = ready[i]
             for stage in range(stages):
+                if boundary_wait is not None and stage:
+                    boundary_wait[stage] += max(0.0, arrival - max(stage_free[stage], upstream_finish))
                 duration = fixed[stage] + full_count[stage]*a + slide_count[stage]*b
                 finish = max(arrival, stage_free[stage]) + duration
                 stage_free[stage] = finish
                 busy[stage] += duration
                 if stage < stages-1:
-                    arrival = schedule_transfer(finish, relay[stage], link_free, shared)
+                    upstream_finish = finish
+                    arrival = relay[stage].schedule(finish, link_free, shared) if include_boundaries else finish
             if context + 1 < end:
                 ready[i] = schedule_transfer(finish, feedback, link_free, shared)
             done = finish  # FIFO last-stage order preserves micro-batch completion order.
@@ -495,7 +566,8 @@ def pipeline_schedule(profiles, transfers, first, end, cp, window):
     return done, first_done, done-prior_done, busy
 
 
-def candidate(mode, model, workload, chip, net, *, include_handoff=False, attention_options=AttentionOptions()):
+def candidate(mode, model, workload, chip, net, *, include_handoff=False, attention_options=AttentionOptions(),
+              gemm_tile=GemmTile()):
     topology = net.topology
     try:
         stages, cp, mbs, layers = layout = mode_layout(mode, model, workload.batch_size, topology, net.devices)
@@ -507,32 +579,36 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False, attent
                 "microbatch_sizes": [], "tp_degree": None, "cp_degree": None, "pp_degree": None,
                 "peak_chiplet_gb": None, "peak_chiplet": None, "peak_device": None, "pipeline_hops": [],
                 "feedback_hops": None, "pcie_service_ms": None, "pcie_bytes": None,
-                **ATTENTION_METRICS, "stages": []}, None, None
+                **ATTENTION_METRICS, **BOUNDARY_METRICS, "stages": []}, None, None
     steps = workload.decode_steps
     peak, prompt_targets = placement(model, chip, net, layout, workload.batch_size,
-                                     workload.input_seq_len, workload.input_seq_len+steps)
+                                     workload.cached_context, workload.final_cache_context)
     forward, feedback = pipeline_paths(stages, net)
+    boundaries = tuple(boundary_sends(path, group, net) for path, group in zip(forward, stages[1:]))
     profiles, relays, work = {}, {}, {}
     kinds = tuple(dict.fromkeys(model.spec.layers))
     for m in set(mbs):
         fixed, full, sliding, blocks = [], [], [], []
         for index, group in enumerate(stages):
-            shard = Shard(model, chip, net, group, cp, m, attention_options)
+            shard = Shard(model, chip, net, group, cp, m, attention_options, gemm_tile)
             local = {kind: shard.block(kind) for kind in kinds if any(k == kind for _, k in layers[index])}
-            prefix, suffix = shard.end_ops(index==0, index==len(stages)-1, index > 0 or len(group) > 1)
+            prefix, suffix = shard.end_ops(index==0, index==len(stages)-1, index == 0 and len(group) > 1)
             duration = math.fsum(op.seconds for op in (*prefix, *suffix))
             duration += math.fsum(op.seconds for _,k in layers[index] for op in local[k])
             fixed.append(duration)
             sliding.append(sum(k=="sliding" for _,k in layers[index]))
             full.append(len(layers[index])-sliding[-1])
             blocks.append((local, prefix, suffix, attention[m]))
-        relays[m] = (tuple(net.transfer_path(path, m * model.spec.hidden * BF16) for path in forward),
+        relays[m] = (tuple(boundary_transfer(sends, m * model.spec.hidden * BF16, chip, net)
+                           for sends in boundaries),
                      net.transfer_path(feedback, m * INT32))
         profiles[m] = (fixed, full, sliding, blocks[0][-1])
         work[m] = blocks
-    end, first, last, busy = pipeline_schedule([profiles[m] for m in mbs], [relays[m] for m in mbs],
-                                               workload.input_seq_len+1, workload.final_seq_len,
-                                               cp, model.spec.window)
+    schedule = ([profiles[m] for m in mbs], [relays[m] for m in mbs],
+                workload.decode_contexts.start, workload.decode_contexts.stop, cp, model.spec.window)
+    boundary_wait = [0.0] * len(stages)
+    end, first, last, busy = pipeline_schedule(*schedule, boundary_wait=boundary_wait if forward else None)
+    without_boundaries = (pipeline_schedule(*schedule, include_boundaries=False)[0] if steps and forward else end)
     bottleneck_chip = max(peak, key=peak.get)
     peak_gb = peak[bottleneck_chip]
     status = "not_run" if not steps else ("oom" if peak_gb > chip.hbm_gb else "ok")
@@ -541,15 +617,19 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False, attent
         dq_s = sum(op.dq_s for m in mbs for _,k in layers[i] for op in work[m][i][0][k])
         d2d_s = sum(op.d2d_s for m in mbs for _,k in layers[i] for op in work[m][i][0][k])
         d2d_s += sum(op.d2d_s for m in mbs for ops in work[m][i][1:3] for op in ops)
-        outgoing = [hop for m in mbs for hop in relays[m][0][i]] if i < len(forward) else []
-        boundary_s = sum(seconds for _, seconds in outgoing) * steps
-        pcie_s = sum(seconds for edge, seconds in outgoing if net.is_pcie(edge)) * steps
+        outgoing = [relays[m][0][i] for m in mbs] if i < len(forward) else []
+        boundary_s = sum(transfer_.service() for transfer_ in outgoing) * steps
+        services = [hop for transfer_ in outgoing for _, path in transfer_.sends for hop in path]
+        pcie_s = sum(seconds for edge, seconds in services if net.is_pcie(edge)) * steps
+        dma_s = sum(seconds for (a, b), seconds in services if a == b) * steps
         stage_metrics.append({"stage": i+1, "device": net.device(group[0]) + 1,
                               "chiplets": [net.coordinates(node) for node in group],
                               "busy_ms": busy[i]*MS, "idle_ms": max(0,end-busy[i])*MS,
                               "weight_dequantization_simd_ms": dq_s*steps*MS,
                               "collective_service_ms": d2d_s*steps*MS,
                               "outgoing_pipeline_service_ms": boundary_s*MS,
+                              "outgoing_pipeline_endpoint_dma_service_ms": dma_s*MS,
+                              "incoming_pipeline_boundary_wait_ms": boundary_wait[i]*MS,
                               "outgoing_pcie_service_ms": pcie_s*MS,
                               "peak_chiplet_gb": max(peak[node] for node in group)})
     pcie_forward_hops = sum(net.is_pcie(link) for path in forward for link in path)
@@ -560,7 +640,7 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False, attent
     metrics = ATTENTION_METRICS.copy()
     if steps:
         final_attention = attention[max(mbs)]
-        slots = (workload.final_seq_len - 2 + cp) // cp
+        slots = (workload.final_cache_context + cp - 1) // cp
         service = final_attention.service(slots)
         metrics.update({f"last_full_attention_{key}_us": value for key, value in service.report(1e6).items()})
         metrics.update(last_full_attention_latency_us=final_attention.seconds(slots) * 1e6,
@@ -578,16 +658,20 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False, attent
             "pipeline_hops": list(map(len, forward)), "feedback_hops": len(feedback),
             "pcie_bytes": pcie_bytes, "pcie_service_ms": sum(stage["outgoing_pcie_service_ms"] for stage in stage_metrics)
             + feedback_pcie_s * max(0, steps-1) * MS,
+            "pp_boundary_service_ms": sum(stage["outgoing_pipeline_service_ms"] for stage in stage_metrics),
+            "pp_boundary_exposed_ms": (end-without_boundaries)*MS,
+            "decode_latency_without_pp_boundaries_ms": without_boundaries*MS,
             **metrics, "stages": stage_metrics}
     if include_handoff and steps:
-        result["handoff"] = handoff(model, chip, net, prompt_targets, workload.batch_size, workload.input_seq_len)
+        result["handoff"] = handoff(model, chip, net, prompt_targets, workload.batch_size, workload.cached_context)
     return result, work, layout
 
 
-def evaluate(model, workload, chip, net, *, include_handoff=False, attention_options=AttentionOptions()):
+def evaluate(model, workload, chip, net, *, include_handoff=False, attention_options=AttentionOptions(),
+             gemm_tile=GemmTile()):
     modes = ("tp+pp",) if net.devices > 1 else MODES
     cases = [candidate(mode, model, workload, chip, net, include_handoff=include_handoff,
-                       attention_options=attention_options) for mode in modes]
+                       attention_options=attention_options, gemm_tile=gemm_tile) for mode in modes]
     feasible = [case for case in cases if case[0]["status"] == "ok"]
     ran = [case for case in cases if case[0]["status"] in ("ok", "oom")]
     # Prefer TP+PP on an exact tie. Keep an explicitly hypothetical case if all modes are OOM.
@@ -646,7 +730,7 @@ def operation_rows(model, chip, workload, chosen, status):
                     key = (m, window)
                     if key not in attention_totals:
                         slots = tuple(((min(context, window) if window else context) + cp - 1) // cp
-                                      for context in range(workload.input_seq_len+1, workload.final_seq_len))
+                                      for context in workload.decode_contexts)
                         service, elapsed, memory_calls = attention.aggregate(slots)
                         width = attention.rows * attention.width
                         work_spec = Work("gqa_attention", 4 * width * sum(slots), service.vector_ops,

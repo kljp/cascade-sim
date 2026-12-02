@@ -76,10 +76,12 @@ def format_comparison(report):
                  report["config"]["common"].get("model", "gpt-oss-120b"))
     workload = report["workload"]
     width = max(15, max(len(row["configuration"]) for row in rows) + 2)
+    lengths = (f"Cached context: {workload['context_length']:,} | One isolated decode step"
+               if "context_length" in workload else
+               f"Prompt: {workload['input_seq_len']:,} | Final length: {workload['final_seq_len']:,}")
     lines = [f"{model} | Configuration comparison",
              f"Run: {report['run']['id']} | Results: {report['run']['output_directory']}",
-             f"Prompt: {workload['input_seq_len']:,} | Final length: {workload['final_seq_len']:,} | "
-             f"Batch: {workload['batch_size']:,}"]
+             f"{lengths} | Batch: {workload['batch_size']:,}"]
     for phase, label, _ in comparison_phases(rows):
         lines.extend(("", label,
                       f"{'Configuration':<{width}}{'Status':<14}{'Latency (ms)':>16}{'Tokens/s':>16}{'Tokens/J':>14}"))
@@ -120,6 +122,8 @@ def format_report(summary):
     ]
     if run["name"]:
         lines.insert(2, f"Name: {run['name']}")
+    if summary.get("timing_mode") == "isolated_decode_step":
+        lines.append("Timing: one isolated decode step with prefill off")
 
     precision = summary["precision"]
     lines.extend((
@@ -150,6 +154,10 @@ def format_report(summary):
         for key, value in summary["cascade_attention"].items():
             lines.append(f"  {key}: {value}")
 
+    if "cascade_gemm_tile" in summary:
+        tile = summary["cascade_gemm_tile"]
+        lines.extend(("", f"CASCADE GEMM tile M x N x K: {tile['m']} x {tile['n']} x {tile['k']}"))
+
     if "parallelism_candidates" in summary:
         selected = summary["parallelism"] or "none"
         lines.extend(("", f"Selected CASCADE parallelism: {selected.upper()}"))
@@ -164,6 +172,9 @@ def format_report(summary):
                 if candidate.get("last_full_attention_latency_us") is not None:
                     lines.append(f"    Last full attention: {display_number(candidate['last_full_attention_latency_us'])}"
                                  f" us, leading resource: {candidate['last_full_attention_bottleneck']}")
+                if candidate.get("pp_boundary_service_ms"):
+                    lines.append(f"    PP boundary: {display_number(candidate['pp_boundary_service_ms'])} ms service, "
+                                 f"{display_number(candidate['pp_boundary_exposed_ms'])} ms exposed")
     if summary.get("kv_handoff"):
         lines.append(f"PCIe KV handoff (ms): {display_number(summary['kv_handoff']['latency_ms'])}")
     lines.extend((

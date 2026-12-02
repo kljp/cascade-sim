@@ -8,8 +8,10 @@ from dataclasses import replace
 from pathlib import Path
 
 from cascade_attention import AttentionOptions, SRAM_PER_PE, Service, Timeline
-from cascade_backend import MODES, Network, Shard, mode_layout, pipeline_schedule, placement, schedule_transfer
+from cascade_backend import (MODES, BoundaryTransfer, Network, Shard, boundary_sends, boundary_transfer,
+                             mode_layout, pipeline_paths, pipeline_schedule, placement, schedule_transfer)
 from cascade_dse import candidate_rows, sweep
+from cascade_gemm import GemmTile, routed_row_counts
 from cascade_sim import CASCADE_CHIPLET, UnsupportedPartitionError, Workload, resolve_model, simulate
 from cascade_topology import BRIDGES, CHIPLETS, EDGES, NEIGHBORS, PACKAGE_RING, package_topology, ring_round, route
 
@@ -37,6 +39,28 @@ class CascadeTests(unittest.TestCase):
         total, first, last, busy = pipeline_schedule(schedule, transfers, 2, 4, 1, None)
         self.assertEqual((total, first, last), (11, 7, 4))
         self.assertEqual(busy, [8]*4)
+
+    def test_pipeline_boundary_cost_can_be_hidden(self):
+        class ZeroAttention:
+            def seconds(self, _slots):
+                return 0
+
+        profile = ([2, 10], [0, 0], [0, 0], ZeroAttention())
+        boundary = BoundaryTransfer(((-1, (((0, 1), 1),)),))
+        transfers = [((boundary,), ())] * 2
+        actual, _, _, _ = pipeline_schedule([profile] * 2, transfers, 1, 2, 1, None)
+        baseline, _, _, _ = pipeline_schedule([profile] * 2, transfers, 1, 2, 1, None,
+                                               include_boundaries=False)
+        self.assertEqual((actual, baseline), (23, 22))
+
+        net = Network()
+        stages = net.topology.clusters
+        first = pipeline_paths(stages, net)[0][0]
+        sends = boundary_sends(first, stages[1], net)
+        self.assertEqual(len(sends), len(stages[1]))
+        self.assertEqual({path[-1][1] for _, path in sends}, set(stages[1]))
+        physical = boundary_transfer(sends, 46_080, CASCADE_CHIPLET, net)
+        self.assertGreater(physical.service(), 46_080 / net.d2d_bw + net.startup)
 
     def test_tp16_all_reduce_adds_fixed_latency_per_ring_round(self):
         bandwidth_only, _ = Network(hop_ns=0).reduce(PACKAGE_RING, 8192)
@@ -193,11 +217,12 @@ class CascadeTests(unittest.TestCase):
                                  model.cache_bytes(8, 131) * (factor if mode == "tp" else 1))
 
     def test_dse_only_selects_fastest_feasible_candidate(self):
-        points = sweep(("glm-4.5-air",), "bf16", batch_sizes=(1, 32), final_lengths=(12_500, 100_000))
+        points = sweep(("glm-4.5-air",), "bf16", batch_sizes=(1, 32), context_length=100_000)
         rows = list(candidate_rows(points))
         self.assertEqual(len(rows), 16)
+        self.assertEqual({r["expert_routing"] for r in rows}, {"expected", "max-distinct"})
+        self.assertEqual({r["context_length"] for r in rows}, {100_000})
         for point in points:
-            self.assertEqual(point["expert_routing"], "expected")
             feasible = [c for c in point["candidates"] if c["status"] == "ok"]
             self.assertEqual(set(c["parallelism"] for c in point["candidates"]), set(MODES))
             if feasible:
@@ -206,6 +231,27 @@ class CascadeTests(unittest.TestCase):
             else:
                 self.assertIsNone(point["selected_parallelism"])
         self.assertEqual(points[-1]["status"], "oom")
+
+    def test_gemm_tiles_charge_weight_and_activation_rereads(self):
+        model = resolve_model("gpt-oss-120b")
+        net = Network()
+        args = (model, CASCADE_CHIPLET, net, net.topology.clusters[0], 1, 32)
+
+        def projection(tile):
+            return Shard(*args, gemm_tile=tile).project("qkv_projection", 32, 128, 128, "attention")
+
+        default = projection(GemmTile())
+        wide_m = projection(GemmTile(m=32))
+        narrow_n = projection(GemmTile(n=32))
+        narrow_k = projection(GemmTile(k=32))
+        self.assertEqual(default.work.weight_bytes, 2 * wide_m.work.weight_bytes)
+        self.assertGreater(narrow_n.work.activation_bytes, default.work.activation_bytes)
+        self.assertEqual(default.work, narrow_k.work)
+        self.assertLess(narrow_k.seconds, default.seconds)
+
+        expected = routed_row_counts(32, 128, 4, "expected")
+        self.assertAlmostEqual(sum(count * tokens for tokens, count in expected), 128)
+        self.assertEqual(routed_row_counts(32, 128, 4, "max-distinct"), ((1, 128),))
 
     def test_original_precision_accounts_for_dequantization(self):
         work = Workload(1024, 1030, 8)

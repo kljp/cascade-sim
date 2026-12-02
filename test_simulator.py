@@ -122,6 +122,20 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(complete["memory"]["prefill_capacity_gb"], 288)
         self.assertEqual(complete["kv_handoff"]["pcie_hop_ns"], 1500)
 
+    def test_fixed_context_matches_one_generation_step_and_ignores_prefill(self):
+        for accelerator in ("rubin", "cascade"):
+            with self.subTest(accelerator=accelerator):
+                fixed = sim.Workload(50_000, 50_001, 4, context_length=128)
+                baseline, rows = sim.simulate(sim.Workload(128, 130, 4), accelerator=accelerator)
+                report, fixed_rows = sim.simulate(fixed, accelerator=accelerator, prefill=True)
+                self.assertEqual(report["workload"], {"context_length": 128, "batch_size": 4})
+                self.assertEqual(report["system"]["prefill_devices"], 0)
+                self.assertNotIn("prefill", report)
+                self.assertEqual(report["decode"], baseline["decode"])
+                self.assertEqual(report["decode"]["steps"], 1)
+                self.assertEqual(report["decode"]["tokens"], 4)
+                self.assertEqual(fixed_rows, rows)
+
     def test_model_layers_and_default_formats(self):
         workload = sim.Workload(8, 10, 1)
         qwen, qwen_rows = sim.simulate(workload, model_name="qwen3-30b-a3b")
