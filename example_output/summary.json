@@ -1,7 +1,7 @@
 {
   "model": "GPT-OSS-120B",
   "accelerator": "rubin",
-  "gpu_profile": "Rubin / CASCADE research baseline with CLI overrides",
+  "gpu_profile": "Rubin",
   "status": "ok",
   "precision": {
     "stored_precision": "mixed",
@@ -14,7 +14,9 @@
     },
     "compute_precision": "bf16",
     "activation_precision": "bf16",
-    "kv_cache_precision": "bf16"
+    "kv_cache_precision": "bf16",
+    "kv_cache_stored_precision": "bf16",
+    "kv_cache_compute_precision": "bf16"
   },
   "workload": {
     "input_seq_len": 8192,
@@ -32,7 +34,8 @@
     "vector_efficiency": 1,
     "hbm_efficiency": 1,
     "launch_us": 0,
-    "reserve_gb": 2
+    "reserve_gb": 2,
+    "kv_cache_tensor_tflops": 4000
   },
   "model_options": {
     "prefill_chunk_size": 2048,
