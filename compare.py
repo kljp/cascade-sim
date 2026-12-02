@@ -8,7 +8,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from cascade_sim import CASCADE_NETWORK_OPTIONS, UNSUPPORTED_PRECISION_EXIT, Workload, write_csv
+from cascade_sim import (CASCADE_NETWORK_OPTIONS, RUBIN_NETWORK_OPTIONS, UNSUPPORTED_CONFIGURATION_EXIT,
+                         Workload, write_csv)
 from run_reporting import comparison_rows, create_run_directory, format_comparison, run_name
 
 SIMULATOR = Path(__file__).with_name("cascade_sim.py").resolve()
@@ -57,8 +58,10 @@ def load_cases(path):
         if options.keys() & {"model", *WORKLOAD_OPTIONS}:
             raise ValueError(f"Set the model and workload only in common (case {name})")
         accelerator = options["accelerator"].lower()
+        multi_rubin = accelerator == "rubin" and options.get("devices", common.get("devices", 1)) not in (None, 1)
         inherited = {key: value for key, value in common.items()
-                     if accelerator == "cascade" or key not in CASCADE_NETWORK_OPTIONS}
+                     if (accelerator == "cascade" or key not in CASCADE_NETWORK_OPTIONS)
+                     and (multi_rubin or key not in RUBIN_NETWORK_OPTIONS)}
         commands[name] = (accelerator, cli_arguments({**inherited, **options}))
     return config, commands
 
@@ -72,7 +75,7 @@ def run_case(name, accelerator, arguments, directory):
                                 text=True, encoding="utf-8", errors="replace")
         if result.returncode == 0:
             return json.loads(summary_file.read_text(encoding="utf-8"))
-        status = "unsupported" if result.returncode == UNSUPPORTED_PRECISION_EXIT else "error"
+        status = "unsupported" if result.returncode == UNSUPPORTED_CONFIGURATION_EXIT else "error"
         reason = result.stderr.strip() or f"Simulator exited with code {result.returncode}"
     except (OSError, ValueError) as error:
         status, reason = "error", str(error)

@@ -49,6 +49,9 @@ def comparison_rows(reports):
         row = {"configuration": configuration, "accelerator": report["accelerator"], "status": report["status"],
                "parallelism": report.get("parallelism"), "chiplets": report.get("package_parameters", {}).get("chiplets"),
                "reason": report.get("reason"), "output_directory": report["run"]["output_directory"]}
+        system = report.get("system", {})
+        row.update(devices=system.get("devices"), interconnect=system.get("interconnect"),
+                   device_parallelism=system.get("parallelism"))
         precision = report.get("precision", {})
         for field in ("stored_precision", "compute_precision", "kv_cache_stored_precision", "kv_cache_compute_precision"):
             row[field] = precision.get(field)
@@ -83,7 +86,11 @@ def format_comparison(report):
         name = row["configuration"]
         if row["chiplets"]:
             mode = (row["parallelism"] or "none").upper()
-            lines.append(f"{name}: {row['chiplets']} chiplets | Selected parallelism: {mode}")
+            lines.append(f"{name}: {row['devices'] or 1} package(s), {row['chiplets']} chiplets per package | "
+                         f"Selected parallelism: {mode}")
+        if row["interconnect"]:
+            lines.append(f"{name}: {row['device_parallelism'].upper()} across {row['devices']} devices | "
+                         f"Interconnect: {row['interconnect'].upper()}")
         if row["compute_precision"]:
             lines.append(f"{name}: Stored / compute: {row['stored_precision']} / {row['compute_precision']} | "
                          f"KV stored / compute: {row['kv_cache_stored_precision']} / {row['kv_cache_compute_precision']}")
@@ -123,6 +130,7 @@ def format_report(summary):
 
     for section, heading in (
         ("workload", "Workload"),
+        ("system", "System"),
         ("gpu_parameters", "GPU parameters"),
         ("model_options", "Model options"),
     ):

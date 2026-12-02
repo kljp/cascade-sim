@@ -8,7 +8,7 @@ from pathlib import Path
 
 from cascade_backend import MODES, Network, mode_layout, pipeline_schedule, placement, schedule_transfer
 from cascade_dse import candidate_rows, sweep
-from cascade_sim import CASCADE_CHIPLET, Workload, resolve_model, simulate
+from cascade_sim import CASCADE_CHIPLET, UnsupportedPartitionError, Workload, resolve_model, simulate
 from cascade_topology import BRIDGES, CHIPLETS, EDGES, NEIGHBORS, PACKAGE_RING, package_topology, ring_round, route
 
 
@@ -29,9 +29,10 @@ class CascadeTests(unittest.TestCase):
 
         profile = ([1]*4, [0]*4, [0]*4, ZeroAttention())
         schedule = [profile]*4
-        transfers = [(0, 0)]*4
-        paths = ((((0, 1),), ((1, 2),), ((2, 3),)), ((3, 0),))
-        total, first, last, busy = pipeline_schedule(schedule, transfers, 2, 4, 1, None, paths)
+        forward = (((0, 1),), ((1, 2),), ((2, 3),))
+        feedback = ((3, 0),)
+        transfers = [(tuple(((path[0], 0),) for path in forward), ((feedback[0], 0),))] * 4
+        total, first, last, busy = pipeline_schedule(schedule, transfers, 2, 4, 1, None)
         self.assertEqual((total, first, last), (11, 7, 4))
         self.assertEqual(busy, [8]*4)
 
@@ -58,8 +59,46 @@ class CascadeTests(unittest.TestCase):
         link = (1, 2)
         calendar = {link: []}
         for ready, finished in ((10, 12), (3, 5), (9, 14)):
-            self.assertEqual(schedule_transfer(ready, (link,), 2, {}, calendar), finished)
+            self.assertEqual(schedule_transfer(ready, ((link, 2),), {}, calendar), finished)
         self.assertEqual(calendar[link], [(3, 5), (10, 12), (12, 14)])
+
+    def test_multi_package_cascade_routes_pcie_and_charges_power(self):
+        workload = Workload(128, 135, 8)
+        summary, _ = simulate(workload, devices=2)
+        slower, _ = simulate(workload, devices=2, cascade_network=Network(pcie_gbps=64))
+        self.assertEqual(summary["prefill"], slower["prefill"])
+        self.assertEqual(summary["prefill"]["power_w"], 2300)
+        self.assertEqual(summary["decode"]["power_w"], 2104)
+        self.assertEqual(summary["memory"]["decode_system_capacity_gb"], 768)
+        self.assertEqual(summary["system"]["interconnect"], "pcie")
+        self.assertEqual(summary["system"]["pp_degree"], 2)
+        candidate, = summary["parallelism_candidates"]
+        self.assertEqual([stage["device"] for stage in candidate["stages"]], [1]*4+[2]*4)
+        self.assertEqual(candidate["pcie_bytes"], 8 * (6 * 2880 * 2 + 5 * 4))
+        self.assertGreater(slower["decode"]["latency_ms"], summary["decode"]["latency_ms"])
+
+    def test_rubin_tp_shards_kv_and_times_collectives_in_both_phases(self):
+        workload = Workload(128, 135, 8)
+        one, _ = simulate(workload, accelerator="rubin")
+        two, rows = simulate(workload, accelerator="rubin", devices=2)
+        slower, _ = simulate(workload, accelerator="rubin", devices=2, nvlink_gbps=900)
+        self.assertEqual(two["memory"]["final_kv_cache_gb"], one["memory"]["final_kv_cache_gb"] / 2)
+        self.assertEqual(two["memory"]["system_capacity_gb"], 576)
+        self.assertEqual(two["system"]["bandwidth_gbps_per_direction"], 1800)
+        for phase in ("prefill", "decode"):
+            self.assertEqual(two[phase]["power_w"], 4600)
+            for row in rows:
+                if row["phase"] == phase and row["operation"].startswith("nvlink_"):
+                    self.assertAlmostEqual(row["nvlink_ms"], row["nvlink_bytes"] / 1.8e9)
+            self.assertGreater(two["system"][f"nvlink_{phase}_ms"], 0)
+            self.assertGreater(slower[phase]["latency_ms"], two[phase]["latency_ms"])
+        settings = {"accelerator": "rubin", "model_name": "qwen3-30b-a3b"}
+        four, _ = simulate(workload, devices=4, **settings)
+        eight, _ = simulate(workload, devices=8, **settings)
+        self.assertEqual(eight["memory"]["kv_head_replication"], 2)
+        self.assertEqual(eight["memory"]["final_kv_cache_gb"], four["memory"]["final_kv_cache_gb"])
+        with self.assertRaises(UnsupportedPartitionError):
+            simulate(workload, accelerator="rubin", devices=3)
 
     def test_single_run_rejects_multiple_accelerators_and_inapplicable_options(self):
         command = [sys.executable, "-S", "cascade_sim.py", "--input-seq-len", "128",

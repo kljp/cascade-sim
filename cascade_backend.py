@@ -22,12 +22,16 @@ class Network:
     hop_ns: float = 0
     hosts: tuple[int, ...] | None = None
     topology: Topology = DEFAULT_TOPOLOGY
+    devices: int = 1
+    pcie_hop_ns: float = 0
 
     def __post_init__(self):
         if any(not math.isfinite(v) or v <= 0 for v in (self.d2d_gbps, self.pcie_gbps)):
             raise ValueError("D2D and PCIe bandwidth must be finite and positive")
-        if not math.isfinite(self.hop_ns) or self.hop_ns < 0:
-            raise ValueError("D2D hop latency must be finite and nonnegative")
+        if any(not math.isfinite(v) or v < 0 for v in (self.hop_ns, self.pcie_hop_ns)):
+            raise ValueError("D2D and PCIe hop latency must be finite and nonnegative")
+        if type(self.devices) is not int or self.devices < 1:
+            raise ValueError("Device count must be a positive integer")
         object.__setattr__(self, "hosts", self.topology.default_hosts if self.hosts is None else tuple(self.hosts))
         if (len(self.hosts) != 2 or len(set(self.hosts)) != 2
                 or any(h not in self.topology.chiplets for h in self.hosts)):
@@ -42,8 +46,45 @@ class Network:
         return self.hop_ns * 1e-9
 
     def report(self):
+        hosts = [self.topology.coordinates(node) for node in self.hosts]
         return {"d2d_gbps": self.d2d_gbps, "pcie_gbps": self.pcie_gbps, "hop_ns": self.hop_ns,
-                "hosts": [self.topology.coordinates(node) for node in self.hosts], **self.topology.report()}
+                "pcie_hop_ns": self.pcie_hop_ns, "devices": self.devices, "hosts": hosts,
+                "pcie_pipeline_links": [{"from_device": d, "from_chiplet": hosts[1],
+                                         "to_device": d+1, "to_chiplet": hosts[0]}
+                                        for d in range(1, self.devices)], **self.topology.report()}
+
+    def device(self, node):
+        return node // len(self.topology.chiplets)
+
+    def coordinates(self, node):
+        return self.topology.coordinates(node % len(self.topology.chiplets))
+
+    def route(self, source, target):
+        ranks = len(self.topology.chiplets)
+        src_device, local_source = divmod(source, ranks)
+        dst_device, local_target = divmod(target, ranks)
+        if src_device == dst_device:
+            offset = src_device * ranks
+            return tuple((a + offset, b + offset) for a, b in self.topology.route(local_source, local_target))
+
+        paths = []
+        direction = 1 if dst_device > src_device else -1
+        send, receive = reversed(self.hosts) if direction == 1 else self.hosts
+        for device in range(src_device, dst_device, direction):
+            source_port = device * ranks + send
+            target_port = (device + direction) * ranks + receive
+            paths.extend(self.route(source, source_port))
+            paths.append((source_port, target_port))
+            source = target_port
+        paths.extend(self.route(source, target))
+        return tuple(paths)
+
+    def is_pcie(self, edge):
+        return self.device(edge[0]) != self.device(edge[1])
+
+    def transfer_path(self, path, size):
+        return tuple((link, size / (self.pcie_gbps * GB) + self.pcie_hop_ns * 1e-9
+                      if self.is_pcie(link) else size / self.d2d_bw + self.startup) for link in path)
 
     def ring(self, group, size, rounds):
         latency = self.topology.communication_round(((edge, size) for edge in self.topology.ring_round(group)),
@@ -69,7 +110,8 @@ class Network:
 
     def reduce(self, group, size):
         if len(group) == 4:
-            edges = self.topology.ring_round(group)
+            ranks = len(self.topology.chiplets)
+            edges = self.topology.ring_round(tuple(node % ranks for node in group))
             duration = sum(self.topology.communication_round(
                 ((edge, size) for a, b in edges[offset::2] for edge in ((a, b), (b, a))),
                 self.d2d_bw, self.startup) for offset in (0, 1))
@@ -82,7 +124,7 @@ class Network:
         return 2 * len(levels) * (size / self.d2d_bw + self.startup), adds
 
 
-def mode_layout(mode, model, batch, topology=DEFAULT_TOPOLOGY):
+def mode_layout(mode, model, batch, topology=DEFAULT_TOPOLOGY, devices=1):
     clusters = topology.clusters
     clustered_ranks = tuple(node for group in clusters for node in group)
     package_ranks = topology.package_ring or clustered_ranks
@@ -93,6 +135,14 @@ def mode_layout(mode, model, batch, topology=DEFAULT_TOPOLOGY):
         "tp+pp": clusters,
     }[mode]
     tp, kv_heads = len(stages[0]), model.spec.kv_heads
+    if devices > 1:
+        if mode != "tp+pp":
+            raise ValueError("Multi-device CASCADE uses TP in each 2x2 group and PP across devices")
+        if devices * len(clusters) > len(model.spec.layers):
+            raise ValueError("The pipeline has more stages than Transformer layers")
+        ranks = len(topology.chiplets)
+        stages = tuple(tuple(device * ranks + node for node in group)
+                       for device in range(devices) for group in clusters)
     if mode == "tp+cp":
         cp = tp // kv_heads
         if cp < 2 or tp % kv_heads:
@@ -349,7 +399,7 @@ class Shard:
                 local_logits = m*(s.vocab//self.tp)*BF16
                 # Use physical shortest paths to the sampling rank; serialize converging traffic.
                 sampler = self.group[0]
-                paths = [net.topology.route(src, sampler) for src in self.group[1:]]
+                paths = [net.route(src, sampler) for src in self.group[1:]]
                 loads = Counter(edge for path in paths for edge in path)
                 hops = max(map(len, paths))
                 seconds = max(loads.values(), default=0)*local_logits/net.d2d_bw + max(tree_depth,hops)*net.startup
@@ -391,28 +441,29 @@ def handoff(model, chip, net, prompt_targets, batch, prompt):
     loads = defaultdict(int)
     hops = 0
     for target, size in prompt_targets.items():
-        path = min((net.topology.route(host, target) for host in net.hosts), key=len)
+        offset = net.device(target) * len(net.topology.chiplets)
+        path = min((net.route(offset + host, target) for host in net.hosts), key=len)
         hops = max(hops, len(path))
         for edge in path:
             loads[edge] += size
-    pcie_s = source_bytes / (net.pcie_gbps*GB)
+    pcie_s = source_bytes / (net.pcie_gbps*GB) + net.pcie_hop_ns * 1e-9
     d2d_s = max(loads.values(), default=0)/net.d2d_bw + hops*net.startup
     write_s = max(prompt_targets.values(), default=0)/(chip.hbm_efficiency*chip.hbm_tbps*1e12)
     return {"latency_ms": max(pcie_s,d2d_s,write_s)*MS, "pcie_bytes": source_bytes,
             "pcie_ms": pcie_s*MS, "d2d_ms": d2d_s*MS, "hbm_write_ms": write_s*MS}
 
 
-def pipeline_paths(stages, topology):
+def pipeline_paths(stages, net):
     if len(stages) == 1:
         return (), ()
     pairs = zip(stages, stages[1:] + stages[:1])
-    paths = [min((topology.route(a, b) for a in source for b in target), key=len)
+    paths = [min((net.route(a, b) for a in source for b in target), key=len)
              for source, target in pairs]
     return tuple(paths[:-1]), paths[-1]
 
 
-def schedule_transfer(start, path, hop_s, link_free, shared):
-    for link in path:
+def schedule_transfer(start, hops, link_free, shared):
+    for link, hop_s in hops:
         if link not in shared:
             start = max(start, link_free.get(link, 0.0)) + hop_s
             link_free[link] = start
@@ -431,7 +482,7 @@ def schedule_transfer(start, path, hop_s, link_free, shared):
     return start
 
 
-def pipeline_schedule(profiles, transfers, first, end, cp, window, paths):
+def pipeline_schedule(profiles, transfers, first, end, cp, window):
     """Schedule whole-stage tasks of each autoregressive micro-batch in FIFO order."""
     if first >= end:
         return (0.0, None, None, [0.0] * len(profiles[0][0]))
@@ -439,8 +490,8 @@ def pipeline_schedule(profiles, transfers, first, end, cp, window, paths):
     busy = [0.0] * stages
     stage_free = [0.0] * stages
     link_free = {}
-    forward, feedback_path = paths
-    uses = Counter(link for path in (*forward, feedback_path) for link in path)
+    forward, feedback_path = transfers[0]
+    uses = Counter(link for path in (*forward, feedback_path) for link, _ in path)
     shared = {link: [] for link, count in uses.items() if count > 1}
     ready = [0.0] * len(profiles)
     first_done = None
@@ -463,8 +514,9 @@ def pipeline_schedule(profiles, transfers, first, end, cp, window, paths):
                 stage_free[stage] = finish
                 busy[stage] += duration
                 if stage < stages-1:
-                    arrival = schedule_transfer(finish, forward[stage], relay, link_free, shared)
-            ready[i] = schedule_transfer(finish, feedback_path, feedback, link_free, shared)
+                    arrival = schedule_transfer(finish, relay[stage], link_free, shared)
+            if context + 1 < end:
+                ready[i] = schedule_transfer(finish, feedback, link_free, shared)
             done = finish  # FIFO last-stage order preserves micro-batch completion order.
         if first_done is None:
             first_done = done
@@ -474,17 +526,18 @@ def pipeline_schedule(profiles, transfers, first, end, cp, window, paths):
 def candidate(mode, model, workload, chip, net):
     topology = net.topology
     try:
-        stages, cp, mbs, layers = layout = mode_layout(mode, model, workload.batch_size, topology)
+        stages, cp, mbs, layers = layout = mode_layout(mode, model, workload.batch_size, topology, net.devices)
     except ValueError as error:
         return {"parallelism": mode, "status": "unsupported", "reason": str(error), "decode_latency_ms": None,
                 "decode_tps": None, "first_step_ms": None, "last_step_ms": None, "last_step_tps": None,
                 "microbatch_sizes": [], "tp_degree": None, "cp_degree": None, "pp_degree": None,
-                "peak_chiplet_gb": None, "peak_chiplet": None, "pipeline_hops": [], "feedback_hops": None,
+                "peak_chiplet_gb": None, "peak_chiplet": None, "peak_device": None, "pipeline_hops": [],
+                "feedback_hops": None, "pcie_service_ms": None, "pcie_bytes": None,
                 "handoff": None, "stages": []}, None, None
     steps = workload.decode_steps
     peak, prompt_targets = placement(model, chip, net, layout, workload.batch_size,
                                      workload.input_seq_len, workload.input_seq_len+steps)
-    forward, feedback = pipeline_paths(stages, topology)
+    forward, feedback = pipeline_paths(stages, net)
     profiles, relays, work = {}, {}, {}
     kinds = tuple(dict.fromkeys(model.spec.layers))
     for m in set(mbs):
@@ -499,13 +552,13 @@ def candidate(mode, model, workload, chip, net):
             sliding.append(sum(k=="sliding" for _,k in layers[index]))
             full.append(len(layers[index])-sliding[-1])
             blocks.append((local, prefix, suffix, shard.attention()))
-        relays[m] = (m * model.spec.hidden * BF16 / net.d2d_bw + net.startup,
-                     m * INT32 / net.d2d_bw + net.startup)
+        relays[m] = (tuple(net.transfer_path(path, m * model.spec.hidden * BF16) for path in forward),
+                     net.transfer_path(feedback, m * INT32))
         profiles[m] = (fixed, full, sliding, blocks[0][-1])
         work[m] = blocks
     end, first, last, busy = pipeline_schedule([profiles[m] for m in mbs], [relays[m] for m in mbs],
                                                workload.input_seq_len+1, workload.final_seq_len,
-                                               cp, model.spec.window, (forward, feedback))
+                                               cp, model.spec.window)
     bottleneck_chip = max(peak, key=peak.get)
     peak_gb = peak[bottleneck_chip]
     status = "not_run" if not steps else ("oom" if peak_gb > chip.hbm_gb else "ok")
@@ -514,27 +567,40 @@ def candidate(mode, model, workload, chip, net):
         dq_s = sum(op.dq_s for m in mbs for _,k in layers[i] for op in work[m][i][0][k])
         d2d_s = sum(op.d2d_s for m in mbs for _,k in layers[i] for op in work[m][i][0][k])
         d2d_s += sum(op.d2d_s for m in mbs for ops in work[m][i][1:3] for op in ops)
-        boundary_s = sum(relays[m][0] for m in mbs) * len(forward[i]) * steps if i < len(forward) else 0
-        stage_metrics.append({"stage": i+1, "chiplets": [topology.coordinates(node) for node in group],
+        outgoing = [hop for m in mbs for hop in relays[m][0][i]] if i < len(forward) else []
+        boundary_s = sum(seconds for _, seconds in outgoing) * steps
+        pcie_s = sum(seconds for edge, seconds in outgoing if net.is_pcie(edge)) * steps
+        stage_metrics.append({"stage": i+1, "device": net.device(group[0]) + 1,
+                              "chiplets": [net.coordinates(node) for node in group],
                               "busy_ms": busy[i]*MS, "idle_ms": max(0,end-busy[i])*MS,
                               "weight_dequantization_simd_ms": dq_s*steps*MS,
                               "collective_service_ms": d2d_s*steps*MS,
                               "outgoing_pipeline_service_ms": boundary_s*MS,
+                              "outgoing_pcie_service_ms": pcie_s*MS,
                               "peak_chiplet_gb": max(peak[node] for node in group)})
+    pcie_forward_hops = sum(net.is_pcie(link) for path in forward for link in path)
+    pcie_feedback_hops = sum(net.is_pcie(link) for link in feedback)
+    pcie_bytes = workload.batch_size * (steps * pcie_forward_hops * model.spec.hidden * BF16
+                                        + max(0, steps-1) * pcie_feedback_hops * INT32)
+    feedback_pcie_s = sum(seconds for m in mbs for link, seconds in relays[m][1] if net.is_pcie(link))
     return {"parallelism": mode, "status": status, "reason": None, "decode_latency_ms": end*MS,
             "decode_tps": workload.batch_size*steps/end if end else None,
             "first_step_ms": first*MS if first is not None else None,
             "last_step_ms": last*MS if last is not None else None,
             "last_step_tps": workload.batch_size/last if last else None,
             "microbatch_sizes": list(mbs), "tp_degree": len(stages[0]), "cp_degree": cp,
-            "pp_degree": len(stages), "peak_chiplet_gb": peak_gb, "peak_chiplet": topology.coordinates(bottleneck_chip),
+            "pp_degree": len(stages), "peak_chiplet_gb": peak_gb, "peak_chiplet": net.coordinates(bottleneck_chip),
+            "peak_device": net.device(bottleneck_chip) + 1,
             "pipeline_hops": list(map(len, forward)), "feedback_hops": len(feedback),
+            "pcie_bytes": pcie_bytes, "pcie_service_ms": sum(stage["outgoing_pcie_service_ms"] for stage in stage_metrics)
+            + feedback_pcie_s * max(0, steps-1) * MS,
             "handoff": handoff(model,chip,net,prompt_targets,workload.batch_size,workload.input_seq_len)
             if steps else None, "stages": stage_metrics}, work, layout
 
 
 def evaluate(model, workload, chip, net):
-    cases = [candidate(mode, model, workload, chip, net) for mode in MODES]
+    modes = ("tp+pp",) if net.devices > 1 else MODES
+    cases = [candidate(mode, model, workload, chip, net) for mode in modes]
     feasible = [case for case in cases if case[0]["status"] == "ok"]
     ran = [case for case in cases if case[0]["status"] in ("ok", "oom")]
     # Prefer TP+PP on an exact tie. Keep an explicitly hypothetical case if all modes are OOM.

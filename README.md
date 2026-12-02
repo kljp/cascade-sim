@@ -104,7 +104,7 @@ Use `--plots` to save the following charts for an individual run.
 
 A CASCADE run evaluates TP, PP, TP+CP, and TP+PP. It selects the feasible mode with the shortest full decode duration, with TP+PP preferred on an exact tie. It schedules every decode step and measures through completion of the last micro-batch. In the default 16-chiplet package, TP+CP attention uses TP8/CP2 for GPT-OSS and GLM and TP4/CP4 for Qwen3. Results include peak capacity per chiplet and both full-run and last-step decode throughput.
 
-The default 16-chiplet package uses 20 physical links across four local 2x2 rings and their four group bridges. Each direction has 128 GB/s. Rubin performs prefill, and the PCIe KV handoff is reported separately and included end to end. The default ingress chiplets are `(2,1)` and `(3,1)`. In CASCADE runs, throughput and capacity overrides apply per chiplet, and phase power overrides apply to the phase's entire accelerator. Link bandwidth and latency are configurable.
+The default 16-chiplet package uses 20 physical links across four local 2x2 rings and their four group bridges. Each direction has 128 GB/s. Rubin performs prefill, and the PCIe KV handoff is reported separately and included end to end. The default ingress chiplets are `(2,1)` and `(3,1)`. In CASCADE runs, throughput and capacity overrides apply per chiplet. Phase power overrides apply per participating GPU or package. Link bandwidth and latency are configurable.
 
 ### Package size
 
@@ -124,7 +124,7 @@ python3 compare.py --config comparison.example.json --out-dir results/package-co
 
 Set the model and workload in `common`. Each named entry in `cases` selects one accelerator and can override shared settings such as precision and hardware rates. Use CLI option names without the leading `--`. Use JSON arrays for options with multiple values, such as `host-chiplets`. Use `true` for switches such as `plots`, or `null` to clear an inherited setting. For example, clear a shared `precision` preset before specifying independent weight or KV precision flags in a case. Shared chiplet and link options are passed only to CASCADE cases. Each case has its own output directory named after the case.
 
-The runner reads each case's `summary.json` and writes `comparison.csv`, `comparison.json`, and `comparison.svg` in the comparison directory. The SVG shows prefill, decode, and end-to-end latency, throughput, and energy efficiency. OOM and unsupported precision appear as statuses. Failed configurations are reported individually, and remaining cases still run.
+The runner reads each case's `summary.json` and writes `comparison.csv`, `comparison.json`, and `comparison.svg` in the comparison directory. The SVG shows prefill, decode, and end-to-end latency, throughput, and energy efficiency. OOM and unsupported configurations appear as statuses. Failed configurations are reported individually, and remaining cases still run.
 
 To redraw the comparison using the saved results, run `python3 compare.py --replot results/package-comparison`.
 
@@ -138,6 +138,31 @@ python3 cascade_dse.py --chiplets 16
 
 The sweep defaults to BF16, maximum-distinct expert routing, and 1,024 prompt tokens. It evaluates four parallelism modes per workload and reports the fastest feasible mode. It prints all 72 results and saves `dse_summary.json`, `dse_results.csv` (288 candidate rows), and `parallelism_dse.svg`. The chart uses average TPS over the full decode interval and shows OOM candidates as gaps. The raw data also includes last-step TPS. Pass `--expert-routing expected` to use probabilistic routing or `--precision original` to use the models' original storage formats.
 
+## Multi-device systems
+
+Set `--devices N` to model several Rubin GPUs or CASCADE decode packages as one system. Each request still contributes to the same global batch. The default is one device.
+
+| Accelerator | Prefill | Decode | Default inter-device bandwidth per direction |
+| --- | --- | --- | ---: |
+| `rubin` | TP across all Rubin GPUs | TP across all Rubin GPUs | NVLink, 1,800 GB/s per GPU |
+| `cascade` | One Rubin GPU | PP across CASCADE packages, with four-chiplet TP groups inside each package | PCIe, 128 GB/s per boundary |
+
+The defaults use the directional rates in [CASCADE Table 2](https://arxiv.org/html/2611.40808v1). Rubin uses a logical ring for NVLink collectives. The model checks peak memory per GPU, shards the FFNs and attention heads, and replicates KV heads when the TP degree exceeds the number of KV heads. The operation breakdown reports NVLink bytes per rank and time for embedding and layer All-Reduce operations and the final token-candidate All-Gather.
+
+CASCADE distributes consecutive layers across the packages. For the default package geometry, four packages provide 16 pipeline stages with local TP4. The model sends activations across a PCIe boundary when the next stage is on a different package. Token IDs travel back along the chain for the next decode step. Transfers include local D2D routes between the stages and PCIe ports. The initial KV handoff shares one Rubin-side PCIe bandwidth budget across the packages. The stage and system summaries report inter-package PCIe service time, separately from the initial handoff. When running one CASCADE package, the simulator still chooses among the local parallelism modes.
+
+Use `--nvlink-gbps` or `--pcie-gbps` to override the corresponding bandwidth. The startup latency defaults to zero and can be set with `--nvlink-hop-ns` or `--pcie-hop-ns`. Decode energy uses the sum of the participating device powers. CASCADE prefill uses one Rubin GPU's power.
+
+```bash
+python3 cascade_sim.py --accelerator rubin --devices 4 \
+  --input-seq-len 1024 --final-seq-len 12500 --batch-size 32 --output-format text
+
+python3 cascade_sim.py --accelerator cascade --devices 4 \
+  --input-seq-len 1024 --final-seq-len 12500 --batch-size 32 --output-format text
+```
+
+In a comparison config, set `devices` in each case to compare device counts under the same workload. Each CASCADE package uses the case's `chiplets` setting.
+
 ## Estimation method
 
 Operation latency is the maximum of compute time and HBM transfer time, plus optional launch overhead. The default settings use dense peak rates and fixed phase power. Capacity includes resident weights, KV cache, an activation workspace estimate, and a configurable HBM reserve.
@@ -150,6 +175,7 @@ CASCADE analytically estimates critical-rank operation costs and schedules stage
 - [`model_profiles.py`](model_profiles.py) defines the model architectures, operations, precision, and memory traffic.
 - [`run_reporting.py`](run_reporting.py) handles run naming and terminal reports. [`run_plots.py`](run_plots.py) generates the optional SVGs.
 - [`cascade_backend.py`](cascade_backend.py) models rank work and pipelines. [`cascade_topology.py`](cascade_topology.py) defines physical D2D links.
+- [`rubin_backend.py`](rubin_backend.py) defines Rubin's TP partition and NVLink collective costs.
 - [`test_simulator.py`](test_simulator.py) and [`test_cascade.py`](test_cascade.py) check timing, capacity, and report accounting.
 
 Run the tests from the repository root:

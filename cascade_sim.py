@@ -13,14 +13,16 @@ from pathlib import Path
 from cascade_backend import Network, evaluate, operation_rows
 from cascade_topology import DEFAULT_CHIPLET_COUNT, package_topology
 from model_profiles import COMPUTE_PRECISIONS, DEFAULT_MODEL, MODEL_PROFILES, STORED_PRECISIONS, Model
+from rubin_backend import DEFAULT_NVLINK_GBPS, RubinTP, UnsupportedPartitionError
 from run_reporting import create_run_directory, format_report, run_name
 
 GB = 10**9
 TERA = 10**12
 MS = 1000
 MAX_CONTEXT = max(profile.max_context for profile in MODEL_PROFILES.values())
-UNSUPPORTED_PRECISION_EXIT = 3
-CASCADE_NETWORK_OPTIONS = ("chiplets", "host-chiplets", "d2d-gbps", "pcie-gbps", "d2d-hop-ns")
+UNSUPPORTED_CONFIGURATION_EXIT = 3
+CASCADE_NETWORK_OPTIONS = ("chiplets", "host-chiplets", "d2d-gbps", "pcie-gbps", "d2d-hop-ns", "pcie-hop-ns")
+RUBIN_NETWORK_OPTIONS = ("nvlink-gbps", "nvlink-hop-ns")
 
 
 class UnsupportedPrecisionError(ValueError):
@@ -203,6 +205,50 @@ def record(table, group, works, gpu, calls=1):
         tally.add(work, gpu.cost(work), gpu, calls=calls)
 
 
+@dataclass
+class NVLinkTotals(Totals):
+    nvlink_bytes: float = 0
+
+
+def record_nvlink(table, group, operation, transfer, calls):
+    size, seconds = transfer
+    tally = table.setdefault((group, operation), NVLinkTotals())
+    tally.calls += calls
+    tally.nvlink_bytes += size * calls
+    tally.latency_ms += seconds * calls * MS
+
+
+def record_embedding(table, rows, gpu, model, tp, calls=1):
+    record(table, "embedding", [model.embedding(rows)], gpu, calls)
+    if tp:
+        record_nvlink(table, "embedding", "nvlink_embedding_all_reduce", tp.all_reduce(rows, model.spec.hidden), calls)
+
+
+def record_output(table, batch, gpu, model, tp, calls=1):
+    record(table, "output", model.output_head(batch), gpu, calls)
+    if tp:
+        record_nvlink(table, "output", "nvlink_token_all_gather", tp.gather_token_candidates(batch), calls)
+
+
+def record_tail(table, kind, rows, gpu, model, tp, calls=1):
+    operations = model.after_attention(rows, kind)
+    if tp is None:
+        record(table, kind, operations, gpu, calls)
+        return
+    first, *middle, last = operations
+    transfer = tp.all_reduce(rows, model.spec.hidden)
+    record(table, kind, [first], gpu, calls)
+    record_nvlink(table, kind, "nvlink_attention_all_reduce", transfer, calls)
+    record(table, kind, middle, gpu, calls)
+    if kind == "full_dense":
+        record_nvlink(table, kind, "nvlink_ffn_all_reduce", transfer, calls)
+        record(table, kind, [last], gpu, calls)
+    else:
+        # Use the existing aggregate accounting for local MoE combination and residual.
+        record(table, kind, [last], gpu, calls)
+        record_nvlink(table, kind, "nvlink_ffn_all_reduce", transfer, calls)
+
+
 def prefill_chunks(workload, options):
     for past in range(0, workload.input_seq_len, options.prefill_chunk_size):
         yield past, min(past + options.prefill_chunk_size, workload.input_seq_len)
@@ -240,12 +286,12 @@ def capacity(workload, gpu, options, model=DEFAULT_MODEL):
     }
 
 
-def simulate_prefill(workload, gpu, options, model=DEFAULT_MODEL):
+def simulate_prefill(workload, gpu, options, model=DEFAULT_MODEL, tp=None):
     table = {}
     batch = workload.batch_size
     for past, end in prefill_chunks(workload, options):
         rows = batch * (end - past)
-        record(table, "embedding", [model.embedding(rows)], gpu)
+        record_embedding(table, rows, gpu, model, tp)
         before = model.before_attention(rows)
         for kind in dict.fromkeys(model.spec.layers):
             stored = min(end - past, model.spec.window) if kind == "sliding" else end - past
@@ -270,9 +316,9 @@ def simulate_prefill(workload, gpu, options, model=DEFAULT_MODEL):
                 tally = table.setdefault((kind, write.operation), Totals())
                 tally.add(write, write_cost, gpu, saved_s=min(saved, write_cost.roofline_s))
                 record(table, kind, [attention], gpu)
-            record(table, kind, model.after_attention(rows, kind), gpu)
+            record_tail(table, kind, rows, gpu, model, tp)
     if workload.generated_per_request:
-        record(table, "output", model.output_head(batch), gpu)
+        record_output(table, batch, gpu, model, tp)
     return table
 
 
@@ -313,12 +359,12 @@ def decode_attention(batch, first_context, steps, kind, gpu, model=DEFAULT_MODEL
     return tally, start.roofline_s, max(end_compute, end_hbm)
 
 
-def simulate_decode(workload, gpu, model=DEFAULT_MODEL):
+def simulate_decode(workload, gpu, model=DEFAULT_MODEL, tp=None):
     table = {}
     batch, steps = workload.batch_size, workload.decode_steps
     if not steps:
         return table, None, None
-    record(table, "embedding", [model.embedding(batch)], gpu, steps)
+    record_embedding(table, batch, gpu, model, tp, steps)
     before = model.before_attention(batch)
     write = model.kv_cache_write(batch)
     first_attention_s = last_attention_s = 0
@@ -330,11 +376,11 @@ def simulate_decode(workload, gpu, model=DEFAULT_MODEL):
         table[kind, "gqa_attention"] = attn
         if kind == "sliding":
             record(table, kind, [write], gpu, steps)
-        record(table, kind, model.after_attention(batch, kind), gpu, steps)
+        record_tail(table, kind, batch, gpu, model, tp, steps)
         count = model.spec.layers.count(kind)
         first_attention_s += count * first_s
         last_attention_s += count * last_s
-    record(table, "output", model.output_head(batch), gpu, steps)
+    record_output(table, batch, gpu, model, tp, steps)
 
     constant_ms = math.fsum(
         (tally.launch_ms if operation == "gqa_attention" else tally.latency_ms)
@@ -395,7 +441,7 @@ def resolve_model(model_name, precision=None, stored_precision=None, compute_pre
                  kv_cache_stored_precision or "bf16", kv_cache_compute_precision, expert_routing)
 
 
-def cascade_memory(prefill_memory, chip, best, chiplet_count):
+def cascade_memory(prefill_memory, chip, best, chiplet_count, devices):
     peak = best["peak_chiplet_gb"] if best else None
     phases = [phase for phase in prefill_memory["oom_phases"] if phase == "prefill"]
     if best and best["status"] == "oom":
@@ -404,7 +450,9 @@ def cascade_memory(prefill_memory, chip, best, chiplet_count):
         "capacity_gb": chip.hbm_gb,
         "peak_estimate_gb": peak,
         "peak_chiplet": best["peak_chiplet"] if best else None,
+        "peak_device": best["peak_device"] if best else None,
         "package_capacity_gb": chip.hbm_gb * chiplet_count,
+        "decode_system_capacity_gb": chip.hbm_gb * chiplet_count * devices,
         "prefill_peak_estimate_gb": prefill_memory["prefill_peak_estimate_gb"],
         "prefill_capacity_gb": prefill_memory["capacity_gb"],
         "oom_phases": phases,
@@ -416,12 +464,21 @@ def cascade_memory(prefill_memory, chip, best, chiplet_count):
 def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b",
              accelerator=DEFAULT_ACCELERATOR, stored_precision=None, compute_precision=None,
              kv_cache_stored_precision=None, kv_cache_compute_precision=None, gpu_overrides=None,
-             precision=None, expert_routing="expected", cascade_network=Network()):
+             precision=None, expert_routing="expected", cascade_network=Network(), devices=1,
+             nvlink_gbps=DEFAULT_NVLINK_GBPS, nvlink_hop_ns=0):
+    if type(devices) is not int or devices < 1:
+        raise ValueError("Device count must be a positive integer")
+    if devices > 1 and accelerator not in ("rubin", "cascade"):
+        raise ValueError("Multi-device simulation supports Rubin and CASCADE")
     model = resolve_model(model_name, precision, stored_precision, compute_precision,
                           kv_cache_stored_precision, kv_cache_compute_precision, expert_routing)
     if workload.final_seq_len > model.spec.max_context:
         raise ValueError(f"{model.spec.name} supports up to {model.spec.max_context:,} context tokens")
     cascade = accelerator == "cascade"
+    if cascade:
+        cascade_network = replace(cascade_network, devices=devices)
+    tp = RubinTP(devices, nvlink_gbps, nvlink_hop_ns) if accelerator == "rubin" and devices > 1 else None
+    rank_model = tp.shard(model) if tp else model
     chiplet_count = len(cascade_network.topology.chiplets) if cascade else 0
     profile = CASCADE_PROFILE if cascade else GPU_PROFILES[accelerator]
     preset = (cascade_profile(model.compute_precision, chiplet_count)
@@ -439,8 +496,8 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
         rubin = GPU_PROFILES["rubin"]
         prefill_gpu = replace(rubin.configure(model.compute_precision), prefill_power_w=gpu.prefill_power_w,
                               kv_cache_tensor_tflops=rubin.tensor_rate(model.kv_cache_compute_precision))
-    memory = capacity(workload, prefill_gpu, options, model)
-    prefill = breakdown("prefill", simulate_prefill(workload, prefill_gpu, options, model), model)
+    memory = capacity(workload, prefill_gpu, options, rank_model)
+    prefill = breakdown("prefill", simulate_prefill(workload, prefill_gpu, options, rank_model, tp), rank_model)
     prefill_ms = math.fsum(row["latency_ms"] for row in prefill)
     steps = workload.decode_steps
     batch = workload.batch_size
@@ -448,10 +505,12 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
     cascade_report = {}
     handoff_ms = handoff_j = 0.0
     unsupported = False
+    prefill_power = gpu.prefill_power_w * (devices if tp else 1)
+    decode_power = gpu.decode_power_w * devices
     if cascade:
         candidates, chosen = evaluate(model, workload, gpu, cascade_network)
         best = chosen[0] if chosen else None
-        memory = cascade_memory(memory, gpu, best, chiplet_count)
+        memory = cascade_memory(memory, gpu, best, chiplet_count, devices)
         unsupported = bool(steps and best is None)
         feasible = best and not memory["oom_phases"]
         decode_ms, first_ms, last_ms = ((best["decode_latency_ms"], best["first_step_ms"], best["last_step_ms"])
@@ -461,7 +520,7 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
         path = best["handoff"] if best else None
         if path:
             handoff_ms = path["latency_ms"]
-            handoff_j = handoff_ms / MS * (gpu.prefill_power_w + gpu.decode_power_w)
+            handoff_j = handoff_ms / MS * (prefill_power + decode_power)
             path = {**path, "energy_j": handoff_j}
         cascade_report = {
             "parallelism": best["parallelism"] if feasible else None,
@@ -481,12 +540,29 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
         for row in prefill:
             row.update(weight_dequantization_simd_ms=0, d2d_ms=0)
     else:
-        decode_table, first_ms, last_ms = simulate_decode(workload, gpu, model)
-        decode = breakdown("decode", decode_table, model)
+        decode_table, first_ms, last_ms = simulate_decode(workload, gpu, rank_model, tp)
+        decode = breakdown("decode", decode_table, rank_model)
         decode_ms = math.fsum(row["latency_ms"] for row in decode)
+    system = {"devices": devices, "prefill_devices": 1 if cascade else devices,
+              "decode_devices": devices, "parallelism": None, "interconnect": None}
+    if tp:
+        memory.update(scope="per_gpu", system_capacity_gb=gpu.hbm_gb * devices,
+                      kv_head_replication=max(1, devices // model.spec.kv_heads))
+        for row in prefill + decode:
+            row["nvlink_ms"] = row["latency_ms"] if "nvlink_bytes" in row else 0
+            row.setdefault("nvlink_bytes", 0)
+        system.update(parallelism="tp", tp_degree=devices, interconnect="nvlink",
+                      bandwidth_gbps_per_direction=tp.nvlink_gbps, hop_ns=tp.hop_ns,
+                      nvlink_prefill_ms=math.fsum(row["nvlink_ms"] for row in prefill),
+                      nvlink_decode_ms=math.fsum(row["nvlink_ms"] for row in decode))
+    if cascade and devices > 1:
+        system.update(parallelism="pp", pp_degree=devices, interconnect="pcie",
+                      bandwidth_gbps_per_direction=cascade_network.pcie_gbps, hop_ns=cascade_network.pcie_hop_ns,
+                      pcie_decode_service_ms=best["pcie_service_ms"] if best else None,
+                      pcie_decode_bytes=best["pcie_bytes"] if best else None)
     status = "oom" if memory["oom_phases"] else "unsupported" if unsupported else "ok"
-    prefill_metrics = phase_metrics(batch * workload.input_seq_len, prefill_ms, gpu.prefill_power_w)
-    decode_metrics = phase_metrics(batch * steps, decode_ms, gpu.decode_power_w)
+    prefill_metrics = phase_metrics(batch * workload.input_seq_len, prefill_ms, prefill_power)
+    decode_metrics = phase_metrics(batch * steps, decode_ms, decode_power)
     total_s = (prefill_ms + handoff_ms + decode_ms) / MS
     total_j = prefill_metrics["energy_j"] + handoff_j + decode_metrics["energy_j"]
     rows = prefill + decode
@@ -495,7 +571,10 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
     return {
         "model": model.spec.name,
         "accelerator": accelerator,
-        "gpu_profile": f"CASCADE ({chiplet_count} chiplets, Rubin prefill)" if cascade else profile.name,
+        "gpu_profile": (f"CASCADE ({devices} x {chiplet_count} chiplets, Rubin prefill)" if cascade and devices > 1
+                        else f"CASCADE ({chiplet_count} chiplets, Rubin prefill)" if cascade
+                        else f"{profile.name} TP{devices}" if tp else profile.name),
+        "system": system,
         **cascade_report,
         "status": status,
         "precision": {"preset": precision or ("custom" if any(x is not None for x in (
@@ -600,6 +679,7 @@ def add_network_arguments(parser):
     network.add_argument("--d2d-gbps", type=float, help="GB/s per link direction (default: 128)")
     network.add_argument("--pcie-gbps", type=float, help="Package handoff bandwidth (default: 128 GB/s)")
     network.add_argument("--d2d-hop-ns", type=float, help="Latency per D2D hop (default: 0 ns)")
+    network.add_argument("--pcie-hop-ns", type=float, help="Latency per PCIe hop (default: 0 ns)")
     network.add_argument("--host-chiplets", nargs=2, type=chiplet_coordinate,
                          metavar="ROW,COL", help="PCIe ingress chiplets (default: middle of west edge)")
 
@@ -608,7 +688,8 @@ def network_from_arguments(args):
     topology = package_topology(DEFAULT_CHIPLET_COUNT if args.chiplets is None else args.chiplets)
     hosts = tuple(topology.chiplet(*position) for position in args.host_chiplets) if args.host_chiplets else None
     overrides = {key: value for key, value in (("d2d_gbps", args.d2d_gbps), ("pcie_gbps", args.pcie_gbps),
-                                                ("hop_ns", args.d2d_hop_ns)) if value is not None}
+                                                ("hop_ns", args.d2d_hop_ns), ("pcie_hop_ns", args.pcie_hop_ns))
+                 if value is not None}
     return Network(hosts=hosts, topology=topology, **overrides)
 
 
@@ -617,6 +698,8 @@ def main():
     parser.add_argument("--model", type=str.lower, choices=MODEL_PROFILES, default="gpt-oss-120b")
     parser.add_argument("--accelerator", "--gpu", type=str.lower, choices=("cascade", *GPU_PROFILES),
                         action="append", help="One accelerator profile (default: cascade)")
+    parser.add_argument("--devices", type=int, default=1,
+                        help="Number of Rubin GPUs or CASCADE decode packages (default: 1)")
     parser.add_argument("--precision", choices=PRECISION_PRESETS,
                         help="Explicit preset takes priority over all individual precision flags (default: BF16)")
     parser.add_argument("--expert-routing", choices=("expected", "max-distinct"), default="expected",
@@ -646,6 +729,9 @@ def main():
     settings.add_argument("--prefill-query-tile", type=int, default=Options.prefill_query_tile)
     settings.add_argument("--overlap-prefill-kv-write", action="store_true")
     add_network_arguments(parser)
+    nvlink = parser.add_argument_group("Rubin NVLink")
+    nvlink.add_argument("--nvlink-gbps", type=float, help="GB/s per GPU per direction (default: 1800)")
+    nvlink.add_argument("--nvlink-hop-ns", type=float, help="Latency per collective round (default: 0 ns)")
     hardware = parser.add_argument_group("accelerator profile overrides")
     for field in asdict(GPU()):
         hardware.add_argument("--" + field.replace("_", "-"), type=float)
@@ -659,6 +745,10 @@ def main():
                            if getattr(args, key.replace("-", "_")) is not None]
         if cascade_options:
             parser.error(f"CASCADE-only options: {', '.join(cascade_options)}")
+    if (accelerator != "rubin" or args.devices == 1) and any(
+        getattr(args, key.replace("-", "_")) is not None for key in RUBIN_NETWORK_OPTIONS
+    ):
+        parser.error("NVLink options require multiple Rubin GPUs")
     started_at = datetime.now(timezone.utc)
     try:
         if args.plots:
@@ -679,7 +769,9 @@ def main():
             stored_precision=args.stored_precision, compute_precision=args.compute_precision,
             kv_cache_stored_precision=args.kv_cache_stored_precision,
             kv_cache_compute_precision=args.kv_cache_compute_precision, gpu_overrides=gpu_overrides,
-            precision=args.precision, expert_routing=args.expert_routing, cascade_network=network_from_arguments(args))
+            precision=args.precision, expert_routing=args.expert_routing, cascade_network=network_from_arguments(args),
+            devices=args.devices, nvlink_gbps=DEFAULT_NVLINK_GBPS if args.nvlink_gbps is None else args.nvlink_gbps,
+            nvlink_hop_ns=0 if args.nvlink_hop_ns is None else args.nvlink_hop_ns)
         directory = create_run_directory(started_at, args.run_name, args.runs_dir, args.out_dir)
         try:
             summary["run"] = {
@@ -696,8 +788,8 @@ def main():
         except Exception:
             shutil.rmtree(directory)
             raise
-    except UnsupportedPrecisionError as error:
-        parser.exit(UNSUPPORTED_PRECISION_EXIT, f"{error}\n")
+    except (UnsupportedPrecisionError, UnsupportedPartitionError) as error:
+        parser.exit(UNSUPPORTED_CONFIGURATION_EXIT, f"{error}\n")
     except (ValueError, OSError) as error:
         parser.exit(2, f"{error}\n")
     print(format_report(summary) if args.output_format == "text" else summary_json)
