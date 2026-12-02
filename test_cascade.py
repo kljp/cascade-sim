@@ -4,9 +4,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
-from cascade_backend import MODES, Network, mode_layout, pipeline_schedule, placement, schedule_transfer
+from cascade_attention import AttentionOptions, SRAM_PER_PE, Service, Timeline
+from cascade_backend import MODES, Network, Shard, mode_layout, pipeline_schedule, placement, schedule_transfer
 from cascade_dse import candidate_rows, sweep
 from cascade_sim import CASCADE_CHIPLET, UnsupportedPartitionError, Workload, resolve_model, simulate
 from cascade_topology import BRIDGES, CHIPLETS, EDGES, NEIGHBORS, PACKAGE_RING, package_topology, ring_round, route
@@ -236,8 +238,55 @@ class CascadeTests(unittest.TestCase):
                 ):
                     for operation, rate in (("qkv_projection", projection_rate), ("gqa_attention", attention_rate)):
                         row = next(r for r in rows if r["phase"] == phase and r["operation"] == operation)
-                        self.assertAlmostEqual(row["tensor_ms"], row["tensor_flops"] / (rate * 1e9))
+                        self.assertAlmostEqual(row["tensor_ms"] - row["attention_softmax_ms"],
+                                               row["tensor_flops"] / (rate * 1e9))
                 self.assertTrue(all(r["weight_dequantization_simd_ms"] == 0 for r in rows))
+
+    def test_attention_array_softmax_and_gqa_kv_reuse(self):
+        model = resolve_model("gpt-oss-120b")
+        network, chip = Network(), CASCADE_CHIPLET
+        attention = {}
+        for mode in ("tp", "tp+cp", "tp+pp"):
+            groups, cp, batches, _ = mode_layout(mode, model, 32)
+            attention[mode] = Shard(model, chip, network, groups[0], cp, batches[0]).attention()
+        tp, cp, pp = (attention[mode] for mode in ("tp", "tp+cp", "tp+pp"))
+        full = tp.service(256)
+        self.assertEqual(tp.service(128).update, 0)
+        self.assertGreater(full.update, 0)
+        self.assertAlmostEqual(full.softmax, 32 * 4 * 256 * 11 / 11e12, places=13)
+        self.assertAlmostEqual(full.kv_read, pp.service(256).kv_read * 2, places=13)
+        self.assertAlmostEqual(cp.service(128).kv_read, pp.service(256).kv_read, places=13)
+        self.assertEqual(cp.service(128).normalize, 0)
+        self.assertLess(tp.peak_sram_bytes_per_pe, SRAM_PER_PE)
+        self.assertEqual(full.bottleneck, "hbm")
+
+    def test_attention_overlap_preserves_work_and_handles_tail_and_local_merge(self):
+        model = resolve_model("gpt-oss-120b")
+        network, chip = Network(), CASCADE_CHIPLET
+        group, cp, batches, _ = mode_layout("tp", model, 1)
+        options = AttentionOptions()
+        args = (model, chip, network, group[0], cp, batches[0])
+        overlap = Shard(*args, options).attention()
+        serial = Shard(*args, replace(options, overlap=False)).attention()
+        slow = Shard(*args, replace(options, softmax_tops=1)).attention()
+        self.assertEqual(overlap.service(1).local_merge, 0)
+        for slots in (128, 257, 8192):
+            service = overlap.service(slots)
+            self.assertEqual(service, serial.service(slots))
+            self.assertGreater(service.local_merge, 0)
+            self.assertAlmostEqual(service.kv_read, slots * 256 / 2.75e12, places=13)
+            self.assertAlmostEqual(serial.seconds(slots), service.hbm + service.vector + service.tensor, places=13)
+            self.assertGreaterEqual(overlap.seconds(slots) + 1e-15, max(service.hbm, service.vector, service.tensor))
+        self.assertLess(overlap.seconds(8192), serial.seconds(8192))
+        self.assertGreater(slow.seconds(8192), overlap.seconds(8192))
+
+    def test_attention_waits_for_kv_and_alternating_buffers(self):
+        tile = Service(kv_read=7, qk=3, softmax=2, av=4, update=6)
+        first = Timeline().advance(tile, overlap=True)
+        second = first.advance(tile, overlap=True)
+        third = second.advance(tile, overlap=True)
+        self.assertEqual((first.read_end, second.read_end, third.read_end), (7, 14, 23))
+        self.assertEqual((first.update_end, second.update_end, third.update_end), (22, 31, 40))
 
     def test_cascade_cli_writes_candidate_and_stage_csv(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -246,6 +295,8 @@ class CascadeTests(unittest.TestCase):
                        "--runs-dir", directory]
             result = json.loads(subprocess.check_output(command, text=True))
             self.assertEqual(result["accelerator"], "cascade")
+            self.assertEqual(result["cascade_attention"]["model"], "fusemax-inspired")
+            self.assertEqual(result["cascade_attention"]["softmax_tops"], 11)
             self.assertIsNone(result["run"]["name"])
             output = Path(result["run"]["output_directory"])
             self.assertRegex(output.name, r"^\d{8}T\d{6}\.\d{6}Z$")
@@ -255,6 +306,10 @@ class CascadeTests(unittest.TestCase):
             self.assertEqual([r["parallelism"] for r in rows if r["selected"] == "True"],
                              [result["parallelism"]])
             self.assertTrue((output / "cascade_stages.csv").is_file())
+            with (output / "operation_breakdown.csv").open(newline="") as stream:
+                gqa = next(row for row in csv.DictReader(stream) if row["operation"] == "gqa_attention")
+            self.assertGreater(float(gqa["attention_softmax_ms"]), 0)
+            self.assertGreater(float(gqa["attention_kv_read_ms"]), 0)
             self.assertEqual(result["precision"]["preset"], "bf16")
 
 

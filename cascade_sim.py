@@ -10,6 +10,8 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from cascade_attention import (ATTENTION_OPTIONS, ATTENTION_SERVICE_FIELDS, AttentionOptions,
+                               add_attention_arguments, attention_from_arguments)
 from cascade_backend import DEFAULT_D2D_HOP_NS, DEFAULT_PCIE_HOP_NS, Network, evaluate, operation_rows
 from cascade_topology import DEFAULT_CHIPLET_COUNT, package_topology
 from model_profiles import (COMPUTE_PRECISIONS, DEFAULT_EXPERT_ROUTING, DEFAULT_MODEL, EXPERT_ROUTING_MODES,
@@ -471,7 +473,8 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
              accelerator=DEFAULT_ACCELERATOR, stored_precision=None, compute_precision=None,
              kv_cache_stored_precision=None, kv_cache_compute_precision=None, gpu_overrides=None,
              precision=None, expert_routing=DEFAULT_EXPERT_ROUTING, cascade_network=Network(), devices=1,
-             nvlink_gbps=DEFAULT_NVLINK_GBPS, nvlink_hop_ns=DEFAULT_NVLINK_HOP_NS, prefill=False):
+             nvlink_gbps=DEFAULT_NVLINK_GBPS, nvlink_hop_ns=DEFAULT_NVLINK_HOP_NS, prefill=False,
+             attention_options=AttentionOptions()):
     if type(devices) is not int or devices < 1:
         raise ValueError("Device count must be a positive integer")
     if devices > 1 and accelerator not in ("rubin", "cascade"):
@@ -506,7 +509,8 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
     unsupported = False
     decode_power = gpu.decode_power_w * devices
     if cascade:
-        candidates, chosen = evaluate(model, workload, gpu, cascade_network, include_handoff=prefill)
+        candidates, chosen = evaluate(model, workload, gpu, cascade_network, include_handoff=prefill,
+                                       attention_options=attention_options)
         best = chosen[0] if chosen else None
         memory = cascade_memory(gpu, best, chiplet_count, devices)
         unsupported = bool(steps and best is None)
@@ -521,6 +525,7 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
             "estimated_parallelism": best["parallelism"] if best else None,
             "parallelism_candidates": candidates,
             "cascade_network": cascade_network.report(),
+            "cascade_attention": attention_options.report(gpu),
             "package_parameters": {
                 "chiplets": chiplet_count, "tensor_tflops": gpu.tensor_tflops * chiplet_count,
                 "kv_cache_tensor_tflops": gpu.kv_cache_tensor_tflops * chiplet_count,
@@ -565,6 +570,7 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
         if cascade:
             for row in prefill_rows:
                 row.update(weight_dequantization_simd_ms=0, d2d_ms=0)
+                row.update({f"attention_{name}_ms": 0 for name in ATTENTION_SERVICE_FIELDS})
         if tp:
             for row in prefill_rows:
                 row.update(nvlink_ms=0, nvlink_bytes=0)
@@ -754,6 +760,7 @@ def main():
     settings.add_argument("--prefill-query-tile", type=int, default=Options.prefill_query_tile)
     settings.add_argument("--overlap-prefill-kv-write", action="store_true")
     add_network_arguments(parser)
+    add_attention_arguments(parser)
     nvlink = parser.add_argument_group("Rubin NVLink")
     nvlink.add_argument("--nvlink-gbps", type=float, help="GB/s per GPU per direction (default: 1800)")
     nvlink.add_argument("--nvlink-hop-ns", type=float,
@@ -767,7 +774,7 @@ def main():
         parser.error("Specify one --accelerator. Use compare.py to evaluate multiple configurations.")
     accelerator = accelerators[0]
     if accelerator != "cascade":
-        cascade_options = [f"--{key}" for key in CASCADE_NETWORK_OPTIONS
+        cascade_options = [f"--{key}" for key in (*CASCADE_NETWORK_OPTIONS, *ATTENTION_OPTIONS)
                            if getattr(args, key.replace("-", "_")) is not None]
         if cascade_options:
             parser.error(f"CASCADE-only options: {', '.join(cascade_options)}")
@@ -798,7 +805,7 @@ def main():
             precision=args.precision, expert_routing=args.expert_routing, cascade_network=network_from_arguments(args),
             devices=args.devices, nvlink_gbps=DEFAULT_NVLINK_GBPS if args.nvlink_gbps is None else args.nvlink_gbps,
             nvlink_hop_ns=DEFAULT_NVLINK_HOP_NS if args.nvlink_hop_ns is None else args.nvlink_hop_ns,
-            prefill=args.prefill == "on")
+            prefill=args.prefill == "on", attention_options=attention_from_arguments(args))
         directory = create_run_directory(started_at, args.run_name, args.runs_dir, args.out_dir)
         try:
             summary["run"] = {

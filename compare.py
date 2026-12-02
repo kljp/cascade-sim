@@ -8,6 +8,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from cascade_attention import ATTENTION_OPTIONS
 from cascade_sim import (CASCADE_NETWORK_OPTIONS, RUBIN_NETWORK_OPTIONS, UNSUPPORTED_CONFIGURATION_EXIT,
                          Workload, write_csv)
 from run_reporting import comparison_rows, create_run_directory, format_comparison, run_name
@@ -60,7 +61,7 @@ def load_cases(path):
         accelerator = options["accelerator"].lower()
         multi_rubin = accelerator == "rubin" and options.get("devices", common.get("devices", 1)) not in (None, 1)
         inherited = {key: value for key, value in common.items()
-                     if (accelerator == "cascade" or key not in CASCADE_NETWORK_OPTIONS)
+                     if (accelerator == "cascade" or key not in (*CASCADE_NETWORK_OPTIONS, *ATTENTION_OPTIONS))
                      and (multi_rubin or key not in RUBIN_NETWORK_OPTIONS)}
         commands[name] = (accelerator, cli_arguments({**inherited, **options}))
     return config, commands

@@ -145,6 +145,11 @@ def format_report(summary):
         for key, value in summary[section].items():
             lines.append(f"  {key}: {value}")
 
+    if "cascade_attention" in summary:
+        lines.extend(("", "CASCADE decode attention"))
+        for key, value in summary["cascade_attention"].items():
+            lines.append(f"  {key}: {value}")
+
     if "parallelism_candidates" in summary:
         selected = summary["parallelism"] or "none"
         lines.extend(("", f"Selected CASCADE parallelism: {selected.upper()}"))
@@ -156,6 +161,9 @@ def format_report(summary):
                 lines.append(f"  {mode:<6} {candidate['status'].upper():<8} "
                              f"{display_number(candidate['decode_tps'])} tokens/s, "
                              f"peak {display_number(candidate['peak_chiplet_gb'])} GB/chiplet")
+                if candidate.get("last_full_attention_latency_us") is not None:
+                    lines.append(f"    Last full attention: {display_number(candidate['last_full_attention_latency_us'])}"
+                                 f" us, leading resource: {candidate['last_full_attention_bottleneck']}")
     if summary.get("kv_handoff"):
         lines.append(f"PCIe KV handoff (ms): {display_number(summary['kv_handoff']['latency_ms'])}")
     lines.extend((

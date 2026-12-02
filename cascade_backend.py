@@ -6,15 +6,19 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from functools import lru_cache
 
+from cascade_attention import (ATTENTION_SERVICE_FIELDS, Attention, AttentionOptions, Service,
+                               merge_work, normalization_work, vector_times)
 from cascade_topology import DEFAULT_TOPOLOGY, Topology, ring_edges
 from model_profiles import BF16, INT32, PRECISION_BITS, Work
 
 MODES = ("tp", "pp", "tp+cp", "tp+pp")
 GB = 10**9
 MS = 1000
-KV_TILE = 128
 DEFAULT_D2D_HOP_NS = 15
 DEFAULT_PCIE_HOP_NS = 1500
+ATTENTION_METRICS = {f"last_full_attention_{key}_us": None for key in ATTENTION_SERVICE_FIELDS}
+ATTENTION_METRICS.update(last_full_attention_latency_us=None, last_full_attention_bottleneck=None,
+                         last_full_attention_kv_read_bytes=None, attention_peak_sram_bytes_per_pe=None)
 
 
 @dataclass(frozen=True)
@@ -189,6 +193,7 @@ class Operation:
     launch_s: float = 0
     compute_calls: int = 0
     memory_calls: int = 0
+    attention_service: Service = Service()
 
 
 def kernel(chip, work, dq_ops=0):
@@ -206,62 +211,17 @@ def transfer(name, seconds, chip, reduction_ops=0):
                      vector_s=reduction, d2d_s=seconds)
 
 
-@dataclass(frozen=True)
-class Attention:
-    one: Work
-    delta: Work
-    tensor: float
-    vector: float
-    hbm: float
-    tensor_delta: float
-    vector_delta: float
-    hbm_delta: float
-    tile_ops: int
-    tile_s: float
-    launch_s: float
-
-    def costs(self, slots):
-        offset = slots - 1
-        compute = (self.tensor + self.vector + (self.tensor_delta + self.vector_delta) * offset
-                   + self.tile_s * (offset // KV_TILE))
-        return compute, self.hbm + self.hbm_delta * offset
-
-    def seconds(self, slots):
-        return max(self.costs(slots)) + self.launch_s
-
-    def aggregate(self, slots, chip):
-        fixed = tuple(slots)
-        offset = sum(fixed) - len(fixed)
-        tiles = sum((n - 1) // KV_TILE for n in fixed)
-        a, d, count = self.one, self.delta, len(fixed)
-        work = Work("gqa_attention",
-                    a.tensor_flops * count + d.tensor_flops * offset,
-                    a.vector_ops * count + d.vector_ops * offset + self.tile_ops * tiles,
-                    a.weight_bytes * count,
-                    a.activation_bytes * count,
-                    a.kv_read_bytes * count + d.kv_read_bytes * offset)
-        cost = chip.cost(work)
-        compute_calls = 0
-        elapsed = self.launch_s * count
-        for n in fixed:
-            compute, memory = self.costs(n)
-            elapsed += max(compute, memory)
-            compute_calls += compute >= memory
-        return Operation(work, elapsed, cost.tensor_s, cost.vector_s, cost.hbm_s,
-                         launch_s=self.launch_s * count, compute_calls=compute_calls,
-                         memory_calls=count - compute_calls)
-
-
 class Shard:
     """Work for the slowest rank of a stage, plus rank-specific weights and KV placement."""
 
-    def __init__(self, model, chip, net, group, cp, batch):
+    def __init__(self, model, chip, net, group, cp, batch, attention_options=AttentionOptions()):
         self.model, self.chip, self.net, self.group, self.cp, self.batch = model, chip, net, group, cp, batch
         self.tp = len(group)
         self.q = model.q // self.tp
         self.kv_heads = model.spec.kv_heads // min(self.tp // cp, model.spec.kv_heads)
         self.kv = 2 * self.kv_heads * model.spec.head_dim
         self.kv_bytes = self.kv_heads * model.kv_cache_bytes_per_token // model.spec.kv_heads
+        self.attention_options = attention_options
 
     def project(self, name, rows, inputs, outputs, component, bias=False, matrices=1):
         work = self.model.projection(name, rows, inputs, outputs, component, bias, matrices)
@@ -293,20 +253,30 @@ class Shard:
         return transfer(name, seconds, self.chip, n * adds)
 
     def attention(self):
-        m, s, chip = self.batch, self.model.spec, self.chip
-        q, heads = self.q * self.cp, s.q_heads * self.cp // self.tp
-        compute = self.model.kv_cache_compute_precision
-        kv_conversion = self.kv * (self.model.kv_cache_stored_precision != compute)
-        query_conversion = q * (compute != "bf16")
-        delta = Work("gqa_attention", 4 * m * q, m * (5 * heads + kv_conversion),
-                     kv_read_bytes=m * self.kv_bytes)
-        one = replace(delta, vector_ops=delta.vector_ops + m * (q + query_conversion + 5 * heads * s.attention_sinks),
-                      weight_bytes=heads * BF16 * s.attention_sinks, activation_bytes=2 * m * q * BF16)
-        a, d = chip.cost(one), chip.cost(delta)
-        tile_ops = 3 * m * q
-        tile_cost = chip.cost(Work("tile_merge", vector_ops=tile_ops)).vector_s
-        return Attention(one, delta, a.tensor_s, a.vector_s, a.hbm_s, d.tensor_s, d.vector_s, d.hbm_s,
-                         tile_ops, tile_cost, chip.launch_us * 1e-6)
+        heads = self.model.spec.q_heads * self.cp // self.tp
+        return Attention(self.model, self.chip, self.attention_options, self.batch, heads,
+                         self.kv_heads, self.kv_bytes // self.kv_heads, self.cp)
+
+    def cp_finalize(self):
+        spec = self.model.spec
+        rows = self.batch * self.q // spec.head_dim
+        payload = rows * (spec.head_dim + 2) * INT32
+        merges = rows * (self.cp - 1)
+        merge = merge_work(merges, spec.head_dim)
+        times = vector_times(merge, self.chip, self.attention_options)
+        d2d_s = self.net.cp_exchange(self.group, self.cp, payload)
+        reduce = Operation(Work("cp_attention_reduce_scatter", vector_ops=sum(merge)), d2d_s + sum(times),
+                           vector_s=sum(times), d2d_s=d2d_s,
+                           attention_service=Service(arithmetic=times[0], reduction=times[1], special=times[2]))
+        norm = normalization_work(rows, spec.head_dim, spec.attention_sinks)
+        times = vector_times(norm, self.chip, self.attention_options)
+        work = Work("cp_attention_normalize", vector_ops=sum(norm), weight_bytes=rows * BF16 * spec.attention_sinks,
+                    activation_bytes=rows * spec.head_dim * BF16)
+        hbm = self.chip.cost(work).hbm_s
+        finalize = Operation(work, sum(times) + hbm, vector_s=sum(times), hbm_s=hbm,
+                             attention_service=Service(normalize=sum(times), arithmetic=times[0],
+                                                       reduction=times[1], special=times[2], conversion=times[3]))
+        return reduce, finalize
 
     def block(self, kind):
         m, s, chip = self.batch, self.model.spec, self.chip
@@ -328,12 +298,9 @@ class Shard:
                                         vector_ops=elements*(self.model.kv_cache_stored_precision != "bf16"))))
         if self.cp > 1:
             payload = m * self.q * BF16
-            states = m * (self.q * BF16 + 2 * (self.q // s.head_dim) * INT32)
             result.append(transfer("cp_query_all_gather",
                                    self.net.cp_exchange(self.group, self.cp, payload), chip))
-            result.append(transfer("cp_attention_reduce_scatter",
-                                   self.net.cp_exchange(self.group, self.cp, states), chip,
-                                   4 * m * self.q * (self.cp-1)))
+            result.extend(self.cp_finalize())
         result.append(self.project("o_projection", m, self.q, s.hidden, "attention", s.output_bias and self.tp == 1))
         if self.tp > 1:
             result.append(self.all_reduce("tp_attention_all_reduce"))
@@ -507,8 +474,11 @@ def pipeline_schedule(profiles, transfers, first, end, cp, window):
         full_slots = (context+cp-1)//cp
         sliding_slots = (min(window,context)+cp-1)//cp if window else 1
         prior_done = done
+        attention_times = {}
         for i, ((fixed, full_count, slide_count, attn), (relay, feedback)) in enumerate(zip(profiles, transfers)):
-            a, b = attn.seconds(full_slots), attn.seconds(sliding_slots)
+            if attn not in attention_times:
+                attention_times[attn] = attn.seconds(full_slots), attn.seconds(sliding_slots)
+            a, b = attention_times[attn]
             arrival = ready[i]
             for stage in range(stages):
                 duration = fixed[stage] + full_count[stage]*a + slide_count[stage]*b
@@ -525,17 +495,19 @@ def pipeline_schedule(profiles, transfers, first, end, cp, window):
     return done, first_done, done-prior_done, busy
 
 
-def candidate(mode, model, workload, chip, net, *, include_handoff=False):
+def candidate(mode, model, workload, chip, net, *, include_handoff=False, attention_options=AttentionOptions()):
     topology = net.topology
     try:
         stages, cp, mbs, layers = layout = mode_layout(mode, model, workload.batch_size, topology, net.devices)
+        attention = {m: Shard(model, chip, net, stages[0], cp, m, attention_options).attention()
+                     for m in set(mbs)}
     except ValueError as error:
         return {"parallelism": mode, "status": "unsupported", "reason": str(error), "decode_latency_ms": None,
                 "decode_tps": None, "first_step_ms": None, "last_step_ms": None, "last_step_tps": None,
                 "microbatch_sizes": [], "tp_degree": None, "cp_degree": None, "pp_degree": None,
                 "peak_chiplet_gb": None, "peak_chiplet": None, "peak_device": None, "pipeline_hops": [],
                 "feedback_hops": None, "pcie_service_ms": None, "pcie_bytes": None,
-                "stages": []}, None, None
+                **ATTENTION_METRICS, "stages": []}, None, None
     steps = workload.decode_steps
     peak, prompt_targets = placement(model, chip, net, layout, workload.batch_size,
                                      workload.input_seq_len, workload.input_seq_len+steps)
@@ -545,7 +517,7 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False):
     for m in set(mbs):
         fixed, full, sliding, blocks = [], [], [], []
         for index, group in enumerate(stages):
-            shard = Shard(model, chip, net, group, cp, m)
+            shard = Shard(model, chip, net, group, cp, m, attention_options)
             local = {kind: shard.block(kind) for kind in kinds if any(k == kind for _, k in layers[index])}
             prefix, suffix = shard.end_ops(index==0, index==len(stages)-1, index > 0 or len(group) > 1)
             duration = math.fsum(op.seconds for op in (*prefix, *suffix))
@@ -553,7 +525,7 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False):
             fixed.append(duration)
             sliding.append(sum(k=="sliding" for _,k in layers[index]))
             full.append(len(layers[index])-sliding[-1])
-            blocks.append((local, prefix, suffix, shard.attention()))
+            blocks.append((local, prefix, suffix, attention[m]))
         relays[m] = (tuple(net.transfer_path(path, m * model.spec.hidden * BF16) for path in forward),
                      net.transfer_path(feedback, m * INT32))
         profiles[m] = (fixed, full, sliding, blocks[0][-1])
@@ -585,6 +557,16 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False):
     pcie_bytes = workload.batch_size * (steps * pcie_forward_hops * model.spec.hidden * BF16
                                         + max(0, steps-1) * pcie_feedback_hops * INT32)
     feedback_pcie_s = sum(seconds for m in mbs for link, seconds in relays[m][1] if net.is_pcie(link))
+    metrics = ATTENTION_METRICS.copy()
+    if steps:
+        final_attention = attention[max(mbs)]
+        slots = (workload.final_seq_len - 2 + cp) // cp
+        service = final_attention.service(slots)
+        metrics.update({f"last_full_attention_{key}_us": value for key, value in service.report(1e6).items()})
+        metrics.update(last_full_attention_latency_us=final_attention.seconds(slots) * 1e6,
+                       last_full_attention_bottleneck=service.bottleneck,
+                       last_full_attention_kv_read_bytes=slots * final_attention.groups * final_attention.kv_bytes,
+                       attention_peak_sram_bytes_per_pe=final_attention.peak_sram_bytes_per_pe)
     result = {"parallelism": mode, "status": status, "reason": None, "decode_latency_ms": end*MS,
             "decode_tps": workload.batch_size*steps/end if end else None,
             "first_step_ms": first*MS if first is not None else None,
@@ -596,15 +578,16 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False):
             "pipeline_hops": list(map(len, forward)), "feedback_hops": len(feedback),
             "pcie_bytes": pcie_bytes, "pcie_service_ms": sum(stage["outgoing_pcie_service_ms"] for stage in stage_metrics)
             + feedback_pcie_s * max(0, steps-1) * MS,
-            "stages": stage_metrics}
+            **metrics, "stages": stage_metrics}
     if include_handoff and steps:
         result["handoff"] = handoff(model, chip, net, prompt_targets, workload.batch_size, workload.input_seq_len)
     return result, work, layout
 
 
-def evaluate(model, workload, chip, net, *, include_handoff=False):
+def evaluate(model, workload, chip, net, *, include_handoff=False, attention_options=AttentionOptions()):
     modes = ("tp+pp",) if net.devices > 1 else MODES
-    cases = [candidate(mode, model, workload, chip, net, include_handoff=include_handoff) for mode in modes]
+    cases = [candidate(mode, model, workload, chip, net, include_handoff=include_handoff,
+                       attention_options=attention_options) for mode in modes]
     feasible = [case for case in cases if case[0]["status"] == "ok"]
     ran = [case for case in cases if case[0]["status"] in ("ok", "oom")]
     # Prefer TP+PP on an exact tie. Keep an explicitly hypothetical case if all modes are OOM.
@@ -635,7 +618,12 @@ def operation_rows(model, chip, workload, chosen, status):
             out[label] = MS * math.fsum(getattr(op,attr)*n for op,n in operations_with_count)
         out["compute_bound_calls"] = sum(op.compute_calls*n for op,n in operations_with_count)
         out["memory_bound_calls"] = sum(op.memory_calls*n for op,n in operations_with_count)
-        out.update(overlap_saved_ms=0, run_status=status)
+        for label in ATTENTION_SERVICE_FIELDS:
+            out[f"attention_{label}_ms"] = MS * math.fsum(
+                getattr(op.attention_service, label) * n for op, n in operations_with_count)
+        saved = (out["tensor_ms"] + out["vector_ms"] + out["hbm_ms"] + out["launch_ms"] - out["latency_ms"]
+                 if name == "gqa_attention" else 0)
+        out.update(overlap_saved_ms=max(0, saved), run_status=status)
         return out
 
     def emit(layer, kind, grouped):
@@ -644,7 +632,7 @@ def operation_rows(model, chip, workload, chosen, status):
 
     # Aggregate one stage's critical-rank service work across its micro-batches.
     counts = Counter(mbs)
-    ledgers = {}
+    ledgers, attention_totals = {}, {}
     for stage, members in enumerate(layers):
         mode_kinds = tuple(dict.fromkeys(k for _,k in members))
         for label, kind in [(f"stage_{stage+1}_input","embedding"), *[(k,k) for k in mode_kinds],
@@ -655,9 +643,21 @@ def operation_rows(model, chip, workload, chosen, status):
                 if label == kind:
                     ops = block[kind]
                     window = model.spec.window if kind == "sliding" else None
-                    slots = ((min(context,window) if window else context) for context
-                             in range(workload.input_seq_len+1, workload.final_seq_len))
-                    a = attention.aggregate(((s+cp-1)//cp for s in slots),chip)
+                    key = (m, window)
+                    if key not in attention_totals:
+                        slots = tuple(((min(context, window) if window else context) + cp - 1) // cp
+                                      for context in range(workload.input_seq_len+1, workload.final_seq_len))
+                        service, elapsed, memory_calls = attention.aggregate(slots)
+                        width = attention.rows * attention.width
+                        work_spec = Work("gqa_attention", 4 * width * sum(slots), service.vector_ops,
+                                         weight_bytes=attention.rows * BF16 * attention.sinks * steps,
+                                         activation_bytes=width * BF16 * (1 + attention.finalize) * steps,
+                                         kv_read_bytes=attention.groups * attention.kv_bytes * sum(slots))
+                        attention_totals[key] = Operation(
+                            work_spec, elapsed, service.tensor, service.vector, service.hbm,
+                            launch_s=attention.launch_s * steps, compute_calls=steps - memory_calls,
+                            memory_calls=memory_calls, attention_service=service)
+                    a = attention_totals[key]
                     by_op[a.work.operation].append((a,count))
                 else:
                     ops = prefix if kind=="embedding" else suffix

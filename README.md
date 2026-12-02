@@ -107,6 +107,25 @@ A CASCADE run evaluates TP, PP, TP+CP, and TP+PP. It selects the feasible mode w
 
 The default 16-chiplet package uses 20 physical links across four local 2x2 rings and their four group bridges. Each direction has 128 GB/s. The default PCIe ingress chiplets are `(2,1)` and `(3,1)`. In CASCADE runs, decode throughput and capacity overrides apply per chiplet. Link bandwidth and latency are configurable.
 
+### CASCADE decode attention
+
+The attention model streams 128-token KV tiles into two PEs per chiplet. Each PE has 2 MiB of scratchpad and the PEs share the chiplet's HBM bandwidth. A PE reuses each loaded KV head across all of its local query heads for the same request. A single KV group uses sequence sharding across the two PEs, followed by a local merge of the FP32 partial states. TP+CP exchanges FP32 partial states across chiplets before final normalization.
+
+The Tensor array runs QK, score-wise softmax, and AV. SIMD updates the running FP32 sum and output once per block and normalizes the result once at the end. The model charges 11 array operations per score at a default 11 TOPS per chiplet, equivalent to two BF16 matmul FLOPs per score-wise array operation at the 22 TFLOPS peak. The tile schedule tracks the dependencies and alternating buffers for HBM reads, Tensor work, and SIMD updates. It includes pipeline fill and drain. [FuseMax](https://arxiv.org/abs/2406.10491)
+
+| Option | Default | Meaning |
+| --- | ---: | --- |
+| `--attention-tile-size` | 128 | KV tokens per PE tile |
+| `--attention-softmax-tops` | 11 | Score-wise Tensor array operations/s per chiplet in trillions |
+| `--attention-reduction-gops` | 128 | SIMD reduction operations/s per chiplet in billions |
+| `--attention-special-gops` | 32 | SIMD exponentials or reciprocals/s per chiplet in billions |
+| `--attention-conversion-gops` | 128 | SIMD conversions/s per chiplet in billions |
+| `--attention-overlap` | `on` | Enable eligible overlap between tiles |
+
+The FP32 SIMD arithmetic peak is 256 GFLOPS per chiplet. The other SIMD rates and FP32 Tensor accumulation are modeling assumptions. These options apply to single runs and `cascade_dse.py`. Use `--attention-softmax-tops` to sweep score-wise array throughput independently of the QK and AV matmul rate.
+
+The operation and layer CSVs report service times for KV reads, QK, softmax, AV, SIMD updates, local merges, and normalization. The `tensor_ms` column includes score-wise softmax. The `tensor_flops` column counts matmul FLOPs. GQA `latency_ms` includes the tile schedule and can be shorter than the sum of resource service times. The candidate CSVs compare each mode's last-step full-attention latency and largest resource service demand on its largest microbatch. This local attention estimate covers a single layer. Whole-decode latency also includes other operations, collectives, and pipeline bubbles.
+
 ### Package size
 
 Use `--chiplets N` on `cascade_sim.py` or `cascade_dse.py` to size one CASCADE package. The default is 16, and `N` must be a positive multiple of four. The simulator arranges the `N/4` groups in a rectangular grid using the closest pair of factors. For example, 36 chiplets form a 6x6 chiplet grid with nine 2x2 groups.
@@ -174,7 +193,7 @@ In a comparison config, set `devices` in each case to compare device counts unde
 
 ## Estimation method
 
-Operation latency is the maximum of compute time and HBM transfer time, plus optional launch overhead. The default settings use dense peak rates and fixed phase power. Capacity includes resident weights, KV cache, an activation workspace estimate, and a configurable HBM reserve.
+Most operation latencies use the maximum of compute time and HBM transfer time, plus optional launch overhead. CASCADE decode GQA uses the tile schedule described above. The default settings use dense peak rates and fixed phase power. Capacity includes resident weights, KV cache, an activation workspace estimate, and a configurable HBM reserve.
 
 CASCADE analytically estimates critical-rank operation costs and schedules stage and boundary-link availability across micro-batches. The raw operation times are service times and can overlap across stages. The decode summary uses the pipeline makespan. The PCIe handoff assumes streaming and takes the maximum of the applicable PCIe, D2D, and HBM write times. Handoff energy uses the configured power of the prefill GPU and the decode devices.
 
@@ -184,6 +203,7 @@ CASCADE analytically estimates critical-rank operation costs and schedules stage
 - [`model_profiles.py`](model_profiles.py) defines the model architectures, operations, precision, and memory traffic.
 - [`run_reporting.py`](run_reporting.py) handles run naming and terminal reports. [`run_plots.py`](run_plots.py) generates the optional SVGs.
 - [`cascade_backend.py`](cascade_backend.py) models rank work and pipelines. [`cascade_topology.py`](cascade_topology.py) defines physical D2D links.
+- [`cascade_attention.py`](cascade_attention.py) models the CASCADE attention tile pipeline and SIMD state updates.
 - [`rubin_backend.py`](rubin_backend.py) defines Rubin's TP partition and NVLink collective costs.
 - [`test_simulator.py`](test_simulator.py) and [`test_cascade.py`](test_cascade.py) check timing, capacity, and report accounting.
 

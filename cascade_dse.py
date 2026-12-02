@@ -7,6 +7,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from cascade_attention import AttentionOptions, add_attention_arguments, attention_from_arguments
 from cascade_backend import MODES, Network, evaluate
 from cascade_sim import (PRECISION_PRESETS, Workload, add_network_arguments, cascade_profile,
                          network_from_arguments, resolve_model, write_csv)
@@ -19,7 +20,7 @@ INPUT_SEQUENCE_LENGTH = 1024
 
 
 def sweep(models, precision, expert_routing=DEFAULT_EXPERT_ROUTING, *, batch_sizes=BATCH_SIZES,
-          final_lengths=FINAL_SEQUENCE_LENGTHS, network=Network()):
+          final_lengths=FINAL_SEQUENCE_LENGTHS, network=Network(), attention_options=AttentionOptions()):
     results = []
     chiplet_count = len(network.topology.chiplets)
     for key in models:
@@ -28,7 +29,7 @@ def sweep(models, precision, expert_routing=DEFAULT_EXPERT_ROUTING, *, batch_siz
         for final in final_lengths:
             for batch in batch_sizes:
                 workload = Workload(INPUT_SEQUENCE_LENGTH, final, batch)
-                candidates, best = evaluate(model, workload, chip, network)
+                candidates, best = evaluate(model, workload, chip, network, attention_options=attention_options)
                 selected = (best[0]["parallelism"] if best and best[0]["status"] == "ok" else None)
                 results.append({
                     "model": model.spec.name, "model_id": key,
@@ -55,12 +56,15 @@ def candidate_rows(results):
                    "selected": candidate["parallelism"] == point["selected_parallelism"]}
 
 
-def format_sweep(results, directory, precision, routing):
+def format_sweep(results, directory, precision, routing, attention_options=AttentionOptions()):
     headings = ("Model                  Final length Batch Selected       Decode TPS   Decode ms")
     lines = [
         f"CASCADE parallelism DSE — {len(results)} workloads, {len(MODES)} candidates each",
         f"Chiplets: {results[0]['chiplets']} | Precision: {precision} | Expert routing: {routing} "
         f"| Prompt: {INPUT_SEQUENCE_LENGTH:,}",
+        f"Attention: {attention_options.tile_size} KV tokens per tile | "
+        f"Array softmax: {attention_options.softmax_tops:g} TOPS/chiplet | "
+        f"Tile overlap: {'on' if attention_options.overlap else 'off'}",
         f"Results: {directory}", "", headings,
     ]
     for r in results:
@@ -82,6 +86,7 @@ def main():
     location.add_argument("--out-dir", type=Path)
     parser.add_argument("--output-format", choices=("text", "json"), default="text")
     add_network_arguments(parser)
+    add_attention_arguments(parser)
     args = parser.parse_args()
     started = datetime.now(timezone.utc)
     try:
@@ -94,7 +99,9 @@ def main():
         models = (args.model,) if args.model else tuple(MODEL_PROFILES)
         network = network_from_arguments(args)
         chiplet_count = len(network.topology.chiplets)
-        points = sweep(models, args.precision, args.expert_routing, network=network)
+        attention_options = attention_from_arguments(args)
+        points = sweep(models, args.precision, args.expert_routing, network=network,
+                       attention_options=attention_options)
         directory = create_run_directory(started, "cascade-dse", args.runs_dir, args.out_dir)
         try:
             report = {
@@ -107,12 +114,16 @@ def main():
                 "batch_sizes": BATCH_SIZES, "modes": MODES,
                 "chiplets": chiplet_count, "network": network.report(),
                 "chiplet": asdict(cascade_profile("bf16", chiplet_count)),
+                "cascade_attention": attention_options.report(cascade_profile("bf16", chiplet_count)),
                 "selection_metric": "minimum full decode latency among feasible candidates",
                 "results": points,
             }
             data = json.dumps(report, indent=2, allow_nan=False)
             (directory / "dse_summary.json").write_text(data + "\n", encoding="utf-8")
-            write_csv(directory / "dse_results.csv", list(candidate_rows(points)))
+            attention_config = {f"attention_{key}": value for key, value in asdict(attention_options).items()}
+            write_csv(directory / "dse_results.csv", [
+                {**attention_config, **row} for row in candidate_rows(points)
+            ])
             write_dse_plot(directory, points, MODES)
         except Exception:
             shutil.rmtree(directory)
@@ -120,7 +131,7 @@ def main():
     except (ValueError, OSError) as error:
         parser.exit(2, f"{error}\n")
     print(data if args.output_format == "json" else
-          format_sweep(points, directory, args.precision, args.expert_routing))
+          format_sweep(points, directory, args.precision, args.expert_routing, attention_options))
 
 
 if __name__ == "__main__":
