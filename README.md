@@ -14,7 +14,7 @@ python3 -m pip install -r requirements.txt
 
 ## Quick start
 
-Run the default accelerator, CASCADE, with GPT-OSS-120B, batch 32, 1,024 prompt tokens, and a final length of 25,000 tokens. The example reports decode only and explicitly selects maximum-distinct expert routing. Omit `--expert-routing max-distinct` to use the default probabilistic model.
+Run the default accelerator, CASCADE, with GPT-OSS-120B, batch 32, 1,024 prompt tokens, and a final length of 25,000 tokens. The example uses BF16 and the default probabilistic expert routing model and reports decode only.
 
 ```bash
 python3 cascade_sim.py \
@@ -22,7 +22,6 @@ python3 cascade_sim.py \
   --input-seq-len 1024 \
   --final-seq-len 25000 \
   --batch-size 32 \
-  --expert-routing max-distinct \
   --run-name cascade-b32 \
   --plots \
   --output-format text
