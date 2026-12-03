@@ -238,6 +238,33 @@ The model assumes a P2P-capable PCIe switch for the AMMA group and sums peer mes
 
 Decode latency covers one batch at a time and sums the exposed operation and transfer times over every decode step. The summary records AMMA chiplet and Rubin GPU capacity separately. Tokens/J uses the sum of all participating decode devices' TDPs. The operation CSV reports the executor and link-specific byte, latency, and DMA-leg counts. D2D bytes count chiplet link traffic on the critical collective, and NVLink bytes use the per-rank ring accounting.
 
+## Decode performance studies
+
+```bash
+python3 decode_study.py single
+python3 decode_study.py multi
+```
+
+Both studies default to all three models, BF16, maximum-distinct expert routing, and decode-only timing. Use `--model` to limit a study to one model, `--precision original` for checkpoint precision, or `--expert-routing expected` for probabilistic routing. Use `--run-name`, `--runs-dir`, or `--out-dir` to locate results. Use `--output-format json` for a machine-readable terminal summary.
+
+| Study | Accelerators | Sweep |
+| --- | --- | --- |
+| `single` | CASCADE and Rubin | Batch sizes 1, 2, 4, 8, 16, 32 at 100K/100K/25K context, and context lengths 12.5K, 25K, 50K, 100K at batch sizes 32/32/8 for GPT-OSS, Qwen3, and GLM, respectively |
+| `multi` | CASCADE, AMMA+Rubin, and Rubin | Strong scaling at 100K context and weak scaling at 100K tokens per device, with 1, 2, 4, and 8 total decode devices and batch sizes 32/32/8 |
+
+The multi-device study divides hybrid devices equally between AMMA and Rubin. The one-device point is N/A for that configuration. Weak-scaling points beyond a model's native context are tagged `context_extrapolated` and represent hardware timing and capacity estimates.
+
+Each point replays 32 decode steps at a fixed attention context, including the current token. Throughput and step latency use the mean completion interval after the first step. CASCADE applies its usual HBM feasibility checks and selects the mode with the lowest completion interval for this study. Tokens/J uses the total decode-device power.
+
+| File | Contents |
+| --- | --- |
+| `results.csv`, `summary.json` | Workload, mapping, capacity status, step latency, throughput, and Tokens/J |
+| `latency_breakdown.csv` | Per-layer service time in milliseconds per step and percentage by operation category |
+| `runs/<case-id>/` | Full operation and layer breakdowns, case settings, and CASCADE candidate and stage data |
+| `throughput.svg`, `energy_efficiency.svg`, `latency_breakdown.svg` | Sweep charts with OOM and unavailable points marked |
+
+The stacked bars use each case's total Transformer layer service time as their denominator. QKV includes Q/K normalization, RoPE, and KV append. Experts includes the dense and shared FFNs. Communication includes collectives, inter-device activation transfers, and CASCADE pipeline boundary and feedback service. Embedding and the LM head are included in the raw case data. Pipeline overlap can make the sum of layer service times differ from elapsed step latency. OOM rows retain modeled estimates in the CSVs and appear as gaps in the performance charts.
+
 ## Estimation method
 
 Most operation latencies use the maximum of compute time and HBM transfer time, plus optional launch overhead. CASCADE decode GQA uses the tile schedule described above. The default settings use dense peak rates and fixed phase power. Capacity includes resident weights, KV cache, an activation workspace estimate, and a configurable HBM reserve.
@@ -253,6 +280,7 @@ CASCADE analytically estimates critical-rank operation costs and schedules stage
 - [`cascade_attention.py`](cascade_attention.py) models the CASCADE attention tile pipeline and SIMD state updates. [`cascade_gemm.py`](cascade_gemm.py) prices GEMM tile traffic and startup and drain costs.
 - [`rubin_backend.py`](rubin_backend.py) defines Rubin's TP partition and NVLink collective costs.
 - [`amma_backend.py`](amma_backend.py) models AMMA attention, FFN placement, and master-to-master transfers.
+- [`decode_study.py`](decode_study.py) runs single- and multi-device studies. [`study_plots.py`](study_plots.py) draws the study charts.
 - [`test_simulator.py`](test_simulator.py), [`test_cascade.py`](test_cascade.py), and [`test_amma.py`](test_amma.py) check timing, capacity, and report accounting.
 
 Run the tests from the repository root:

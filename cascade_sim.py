@@ -40,13 +40,21 @@ class Workload:
     final_seq_len: int | None
     batch_size: int
     context_length: int | None = None
+    context_repeats: int = 1
+    allow_context_extrapolation: bool = False
 
     def __post_init__(self):
         if self.batch_size < 1:
             raise ValueError("Batch size must be positive")
+        if type(self.context_repeats) is not int or self.context_repeats < 1:
+            raise ValueError("Context repeats must be a positive integer")
+        if self.context_length is None and (self.context_repeats != 1 or self.allow_context_extrapolation):
+            raise ValueError("Context replay and extrapolation require a fixed context")
         if self.context_length is not None:
-            if type(self.context_length) is not int or not 0 <= self.context_length < MAX_CONTEXT:
-                raise ValueError(f"Require 0 <= context length < {MAX_CONTEXT} for one decode step")
+            if type(self.context_length) is not int or self.context_length < 0:
+                raise ValueError("Context length must be a nonnegative integer")
+            if self.context_length >= MAX_CONTEXT and not self.allow_context_extrapolation:
+                raise ValueError(f"Require context length < {MAX_CONTEXT} for isolated decode")
             object.__setattr__(self, "input_seq_len", None)
             object.__setattr__(self, "final_seq_len", None)
         elif (self.input_seq_len is None or self.final_seq_len is None
@@ -55,11 +63,11 @@ class Workload:
 
     @property
     def generated_per_request(self):
-        return 1 if self.context_length is not None else self.final_seq_len - self.input_seq_len
+        return self.context_repeats if self.context_length is not None else self.final_seq_len - self.input_seq_len
 
     @property
     def decode_steps(self):
-        return 1 if self.context_length is not None else max(0, self.generated_per_request - 1)
+        return self.context_repeats if self.context_length is not None else max(0, self.generated_per_request - 1)
 
     @property
     def cached_context(self):
@@ -68,15 +76,20 @@ class Workload:
     @property
     def decode_contexts(self):
         start = self.cached_context + 1
+        if self.context_repeats > 1:
+            return (start,) * self.context_repeats
         return range(start, start + self.decode_steps)
 
     @property
     def final_cache_context(self):
-        return self.cached_context + self.decode_steps
+        return self.cached_context + (1 if self.context_length is not None else self.decode_steps)
 
     def report(self):
         if self.context_length is not None:
-            return {"context_length": self.context_length, "batch_size": self.batch_size}
+            report = {"context_length": self.context_length, "batch_size": self.batch_size}
+            if self.context_repeats > 1:
+                report["context_repeats"] = self.context_repeats
+            return report
         return {"input_seq_len": self.input_seq_len, "final_seq_len": self.final_seq_len,
                 "batch_size": self.batch_size}
 
@@ -354,9 +367,9 @@ def simulate_prefill(workload, gpu, options, model=DEFAULT_MODEL):
     return table
 
 
-def decode_attention(batch, first_context, steps, kind, gpu, model=DEFAULT_MODEL):
+def decode_attention(batch, first_context, steps, kind, gpu, model=DEFAULT_MODEL, *, fixed_context=False):
     first_slots = min(first_context, model.spec.window) if kind == "sliding" else first_context
-    last_context = first_context + steps - 1
+    last_context = first_context if fixed_context else first_context + steps - 1
     last_slots = min(last_context, model.spec.window) if kind == "sliding" else last_context
     changing_steps = last_slots - first_slots + 1
     slot_sum = (first_slots + last_slots) * changing_steps // 2
@@ -404,7 +417,8 @@ def simulate_decode(workload, gpu, model=DEFAULT_MODEL, tp=None):
         record(table, kind, before, gpu, steps)
         if kind != "sliding":
             record(table, kind, [write], gpu, steps)
-        attn, first_s, last_s = decode_attention(batch, workload.decode_contexts.start, steps, kind, gpu, model)
+        attn, first_s, last_s = decode_attention(batch, workload.decode_contexts[0], steps, kind, gpu, model,
+                                               fixed_context=workload.context_length is not None)
         table[kind, "gqa_attention"] = attn
         if kind == "sliding":
             record(table, kind, [write], gpu, steps)
@@ -513,7 +527,7 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
                           kv_cache_stored_precision, kv_cache_compute_precision, expert_routing)
     prefill = prefill and workload.context_length is None
     limit = workload.final_seq_len if workload.context_length is None else workload.final_cache_context
-    if limit > model.spec.max_context:
+    if limit > model.spec.max_context and not workload.allow_context_extrapolation:
         raise ValueError(f"{model.spec.name} supports up to {model.spec.max_context:,} context tokens")
     cascade = accelerator == "cascade"
     if cascade:
@@ -694,7 +708,9 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
             else "bf16"), **model.precision_report()},
         "expert_routing": expert_routing,
         "workload": workload.report(),
-        **({"timing_mode": "isolated_decode_step"} if workload.context_length is not None else {}),
+        **({"timing_mode": "fixed_context_replay" if workload.context_repeats > 1 else "isolated_decode_step",
+            **({"context_extrapolated": True} if limit > model.spec.max_context else {})}
+           if workload.context_length is not None else {}),
         "gpu_parameters": gpu_parameters,
         "model_options": asdict(options),
         "memory": memory,

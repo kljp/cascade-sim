@@ -384,8 +384,8 @@ def simulate_decode(model, workload, chip, rubin, mapping, network, nvlink, *, p
                         vector=service.vector, hbm=service.hbm, launch=launch, compute_calls=compute_calls,
                         memory_calls=steps - compute_calls, attention=service)
         layer_count = spec.layers.count(kind)
-        first_attention_s += samples[slots(workload.decode_contexts.start)][1] * layer_count
-        last_service, last_seconds = samples[slots(workload.decode_contexts.stop - 1)]
+        first_attention_s += samples[slots(workload.decode_contexts[0])][1] * layer_count
+        last_service, last_seconds = samples[slots(workload.decode_contexts[-1])]
         last_attention_s += last_seconds * layer_count
         summaries[kind] = {
             "latency_us": (last_seconds + chip.launch_us * 1e-6) * 1e6,

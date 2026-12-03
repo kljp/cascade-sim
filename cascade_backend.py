@@ -20,7 +20,7 @@ DEFAULT_PCIE_HOP_NS = 1500
 ATTENTION_METRICS = {f"last_full_attention_{key}_us": None for key in ATTENTION_SERVICE_FIELDS}
 ATTENTION_METRICS.update(last_full_attention_latency_us=None, last_full_attention_bottleneck=None,
                          last_full_attention_kv_read_bytes=None, attention_peak_sram_bytes_per_pe=None)
-BOUNDARY_METRICS = dict(pp_boundary_service_ms=None, pp_boundary_exposed_ms=None,
+BOUNDARY_METRICS = dict(pp_boundary_service_ms=None, pp_boundary_exposed_ms=None, pp_feedback_service_ms=None,
                         decode_latency_without_pp_boundaries_ms=None)
 
 
@@ -537,7 +537,7 @@ def schedule_transfer(start, hops, link_free, shared):
 
 
 def pipeline_schedule(profiles, transfers, first, end, cp, window, *, include_boundaries=True,
-                      boundary_wait=None):
+                      boundary_wait=None, fixed_context=False):
     """Schedule whole-stage tasks of each autoregressive micro-batch in FIFO order."""
     if first >= end:
         return (0.0, None, None, [0.0] * len(profiles[0][0]))
@@ -558,7 +558,8 @@ def pipeline_schedule(profiles, transfers, first, end, cp, window, *, include_bo
     ready = [0.0] * len(profiles)
     first_done = None
     prior_done = done = 0.0
-    for context in range(first, end):
+    for iteration in range(first, end):
+        context = first if fixed_context else iteration
         if shared:
             earliest = min(ready)
             for slots in shared.values():
@@ -583,7 +584,7 @@ def pipeline_schedule(profiles, transfers, first, end, cp, window, *, include_bo
                 if stage < stages-1:
                     upstream_finish = finish
                     arrival = relay[stage].schedule(finish, link_free, shared) if include_boundaries else finish
-            if context + 1 < end:
+            if iteration + 1 < end:
                 ready[i] = schedule_transfer(finish, feedback, link_free, shared)
             done = finish  # FIFO last-stage order preserves micro-batch completion order.
         if first_done is None:
@@ -632,11 +633,14 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False, attent
                      net.transfer_path(feedback, m * INT32))
         profiles[m] = (fixed, full, sliding, attention[m])
         work[m] = blocks
+    first_context = workload.cached_context + 1
     schedule = ([profiles[m] for m in mbs], [relays[m] for m in mbs],
-                workload.decode_contexts.start, workload.decode_contexts.stop, cp, model.spec.window)
+                first_context, first_context + steps, cp, model.spec.window)
+    fixed_context = workload.context_length is not None
     boundary_wait = [0.0] * len(stages)
-    end, first, last, busy = pipeline_schedule(*schedule, boundary_wait=boundary_wait if forward else None)
-    without_boundaries = (pipeline_schedule(*schedule, include_boundaries=False)[0]
+    end, first, last, busy = pipeline_schedule(*schedule, fixed_context=fixed_context,
+                                               boundary_wait=boundary_wait if forward else None)
+    without_boundaries = (pipeline_schedule(*schedule, include_boundaries=False, fixed_context=fixed_context)[0]
                           if steps and forward else end)
     bottleneck_chip = max(peak, key=peak.get)
     peak_gb = peak[bottleneck_chip]
@@ -669,6 +673,7 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False, attent
     pcie_bytes = workload.batch_size * (steps * pcie_forward_hops * model.spec.hidden * BF16
                                         + max(0, steps-1) * pcie_feedback_hops * INT32)
     feedback_pcie_s = sum(seconds for m in mbs for link, seconds in relays[m][1] if net.is_pcie(link))
+    feedback_s = sum(seconds for m in mbs for _, seconds in relays[m][1])
     metrics = ATTENTION_METRICS.copy()
     if steps:
         final_attention = attention[max(mbs)]
@@ -692,6 +697,7 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False, attent
             "pcie_bytes": pcie_bytes, "pcie_service_ms": sum(stage["outgoing_pcie_service_ms"] for stage in stage_metrics)
             + feedback_pcie_s * max(0, steps-1) * MS,
             "pp_boundary_service_ms": sum(stage["outgoing_pipeline_service_ms"] for stage in stage_metrics),
+            "pp_feedback_service_ms": feedback_s * max(0, steps-1) * MS,
             "pp_boundary_exposed_ms": (end-without_boundaries)*MS,
             "decode_latency_without_pp_boundaries_ms": without_boundaries*MS,
             **metrics, "stages": stage_metrics}
@@ -700,11 +706,16 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False, attent
     return result, work, layout
 
 
-def choose_candidate(cases):
+def choose_candidate(cases, *, steady_state=False):
     feasible = [case for case in cases if case[0]["status"] == "ok"]
     ran = [case for case in cases if case[0]["status"] in ("ok", "oom")]
     # Prefer TP+PP on an exact tie. Keep a hypothetical case if every viable layout is OOM.
-    order = lambda case: (case[0]["decode_latency_ms"], case[0]["parallelism"] != "tp+pp")
+    def order(case):
+        report = case[0]
+        elapsed = report["decode_latency_ms"]
+        if steady_state:
+            elapsed -= report["first_step_ms"]
+        return elapsed, report["parallelism"] != "tp+pp"
     return min(feasible or ran, key=order, default=None)
 
 
@@ -712,7 +723,7 @@ def evaluate(model, workload, chip, net, *, include_handoff=False, attention_opt
              gemm_tile=GemmTile()):
     cases = [candidate(mode, model, workload, chip, net, include_handoff=include_handoff,
                        attention_options=attention_options, gemm_tile=gemm_tile) for mode in MODES]
-    return [case[0] for case in cases], choose_candidate(cases)
+    return [case[0] for case in cases], choose_candidate(cases, steady_state=workload.context_repeats > 1)
 
 
 def operation_rows(model, chip, workload, chosen, status):
