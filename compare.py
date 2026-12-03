@@ -8,12 +8,12 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from amma_backend import ACCELERATOR as AMMA_RUBIN, device_counts
-from cascade_attention import ATTENTION_OPTIONS
-from cascade_gemm import GEMM_OPTIONS
-from cascade_sim import (CASCADE_NETWORK_OPTIONS, RUBIN_NETWORK_OPTIONS, UNSUPPORTED_CONFIGURATION_EXIT,
+from cascade_simulator.backends.amma_backend import ACCELERATOR as AMMA_RUBIN, device_counts
+from cascade_simulator.cascade_attention import ATTENTION_OPTIONS
+from cascade_simulator.cascade_gemm import GEMM_OPTIONS
+from cascade_simulator.simulator import (CASCADE_NETWORK_OPTIONS, RUBIN_NETWORK_OPTIONS, UNSUPPORTED_CONFIGURATION_EXIT,
                          Workload, write_csv)
-from run_reporting import comparison_rows, create_run_directory, format_comparison, run_name
+from cascade_simulator.run_reporting import comparison_rows, create_run_directory, format_comparison, run_name
 
 SIMULATOR = Path(__file__).with_name("cascade_sim.py").resolve()
 WORKLOAD_OPTIONS = ("input-seq-len", "final-seq-len", "batch-size", "context-length")
@@ -117,7 +117,7 @@ def main():
     args = parser.parse_args()
 
     try:
-        from run_plots import write_comparison_plot
+        from cascade_simulator.run_plots import write_comparison_plot
     except ModuleNotFoundError as error:
         if error.name != "matplotlib":
             raise

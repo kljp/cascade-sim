@@ -254,7 +254,7 @@ Both studies default to all three models, BF16, maximum-distinct expert routing,
 
 The multi-device study divides hybrid devices equally between AMMA and Rubin. The one-device point is N/A for that configuration. Weak-scaling points beyond a model's native context are tagged `context_extrapolated` and represent hardware timing and capacity estimates.
 
-Each point replays 32 decode steps at a fixed attention context, including the current token. Throughput and step latency use the mean completion interval after the first step. CASCADE applies its usual HBM feasibility checks and selects the mode with the lowest completion interval for this study. Tokens/J uses the total decode-device power.
+Each point runs two consecutive decode steps at a fixed attention context, including the current token. Throughput is the batch size divided by the interval between the first and second completions. The first-step latency is reported separately and includes pipeline fill. CASCADE applies its usual HBM feasibility checks and selects the mode with the lowest completion interval for this study. Tokens/J uses the total decode-device power.
 
 | File | Contents |
 | --- | --- |
@@ -273,15 +273,12 @@ CASCADE analytically estimates critical-rank operation costs and schedules stage
 
 ## Source and tests
 
-- [`cascade_sim.py`](cascade_sim.py) contains the CLI, timing model, and report generation.
-- [`model_profiles.py`](model_profiles.py) defines the model architectures, operations, precision, and memory traffic.
-- [`run_reporting.py`](run_reporting.py) handles run naming and terminal reports. [`run_plots.py`](run_plots.py) generates the optional SVGs.
-- [`cascade_backend.py`](cascade_backend.py) models rank work and pipelines. [`cascade_topology.py`](cascade_topology.py) defines physical D2D links.
-- [`cascade_attention.py`](cascade_attention.py) models the CASCADE attention tile pipeline and SIMD state updates. [`cascade_gemm.py`](cascade_gemm.py) prices GEMM tile traffic and startup and drain costs.
-- [`rubin_backend.py`](rubin_backend.py) defines Rubin's TP partition and NVLink collective costs.
-- [`amma_backend.py`](amma_backend.py) models AMMA attention, FFN placement, and master-to-master transfers.
-- [`decode_study.py`](decode_study.py) runs single- and multi-device studies. [`study_plots.py`](study_plots.py) draws the study charts.
-- [`test_simulator.py`](test_simulator.py), [`test_cascade.py`](test_cascade.py), and [`test_amma.py`](test_amma.py) check timing, capacity, and report accounting.
+| Location | Contents |
+| --- | --- |
+| Repository root | [Simulator CLI](cascade_sim.py), [decode studies](decode_study.py), [parallelism sweep](cascade_dse.py), and [configuration comparison](compare.py) |
+| [`cascade_simulator/`](cascade_simulator/) | [Simulation driver](cascade_simulator/simulator.py), [model profiles](cascade_simulator/model_profiles.py), attention and GEMM kernels, reports, and plots |
+| [`cascade_simulator/backends/`](cascade_simulator/backends/) | CASCADE, Rubin, and AMMA+Rubin backend timing and network models |
+| [`tests/`](tests/) | Timing, HBM capacity, and report regression tests |
 
 Run the tests from the repository root:
 
