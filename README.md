@@ -64,7 +64,7 @@ Projection and KV attention rates are selected independently. Precision conversi
 
 ### Expert routing
 
-Single runs, comparisons without a routing override, and parallelism sweeps default to `--expert-routing expected`. The model assumes each token independently chooses `K` distinct experts uniformly from `E` routed experts. For `N` tokens processed together, the expected number of distinct experts is `E * (1 - (1 - K/E)^N)`. In pipeline modes, the simulator uses the token count of each micro-batch. The expected count determines expert weight reads and dequantization work. The number of expert assignments remains `K * N`. Use `--expert-routing max-distinct` to assume the maximum possible number of distinct experts, `min(E, K * N)`.
+Single runs and comparisons without a routing override default to `--expert-routing expected`. The parallelism sweep defaults to both routing policies. The expected model assumes each token independently chooses `K` distinct experts uniformly from `E` routed experts. For `N` tokens processed together, the expected number of distinct experts is `E * (1 - (1 - K/E)^N)`. In pipeline modes, the simulator uses the token count of each microbatch. The expected count determines expert weight reads and dequantization work. The number of expert assignments remains `K * N`. Use `--expert-routing max-distinct` to assume the maximum possible number of distinct experts, `min(E, K * N)`.
 
 ## Accelerator specifications
 
@@ -117,15 +117,17 @@ To redraw the comparison using the saved results, run `python3 compare.py --repl
 
 ## CASCADE parallelism sweep
 
-Run a design space exploration across three models, six batch sizes (1, 2, 4, 8, 16, 32), and four final sequence lengths (12,500, 25,000, 50,000, 100,000). Final length includes the prompt and all generated tokens.
+Run a design space exploration across the three models and six batch sizes (1, 2, 4, 8, 16, 32). By default, the sweep measures one isolated decode step at each cached context length (12,500, 25,000, 50,000, 100,000). Each measurement includes pipeline fill and ends when the final microbatch completes.
 
 ```bash
 python3 cascade_dse.py --chiplets 16
+python3 cascade_dse.py --chiplets 16 --context-length
+python3 cascade_dse.py --chiplets 16 --final-seq-len
 ```
 
-The sweep defaults to BF16, 1,024 prompt tokens, and both the `expected` and `max-distinct` routing policies. Both policies are reported side by side in the terminal and shown in the SVG. The full grid contains 144 workload-policy results and 576 candidate rows across four parallelism modes. Outputs are `dse_summary.json`, `dse_results.csv`, and `parallelism_dse.svg`. The chart uses mean TPS over the full decode interval and shows OOM candidates as gaps. To sweep one policy, pass `--expert-routing expected` or `--expert-routing max-distinct`. Use `--precision original` for the models' original storage formats.
+Both modes use the same four preset lengths. `--context-length` uses each length as the cached context before one decode step. `--final-seq-len` uses each length as the final sequence length and measures the entire decode interval from a 1,024-token prompt. The final length includes prompt and generated tokens. The flags are mutually exclusive. The SVG shows step TPS in context mode and mean decode TPS in final-sequence mode.
 
-Pass `--context-length N` to replace the final-length grid with one cached context and compare isolated decode-step latency under both policies. Attention and GEMM tile flags apply to both forms of the sweep.
+The sweep defaults to BF16 and both the `expected` and `max-distinct` routing policies. It reports the policies side by side in the terminal and shows them in the SVG. The full grid contains 144 workload-policy results and 576 candidate rows. Outputs are `dse_summary.json`, `dse_results.csv`, and `parallelism_dse.svg`. The SVG shows OOM candidates as gaps. Pass `--model` to limit the sweep to one model, `--expert-routing` to use one policy, or `--precision original` to use the models' original storage formats. Attention and GEMM tile flags apply to both timing modes.
 
 ## Decode performance studies
 
@@ -196,7 +198,7 @@ Set `--devices N` to model several Rubin GPUs or CASCADE decode packages as one 
 
 The defaults use the directional rates in [CASCADE Table 2](https://arxiv.org/html/2611.40808v1). Standalone Rubin uses a logical ring for NVLink collectives. The model checks peak memory per GPU, shards the FFNs and attention heads, and replicates KV heads when the TP degree exceeds the number of KV heads. The operation breakdown reports NVLink bytes per rank and time for embedding and layer All-Reduce operations and the final token-candidate All-Gather.
 
-CASCADE distributes consecutive layers across the packages and uses the same microbatch split for all four candidates. Each candidate applies one mode (TP, PP, TP+CP, or TP+PP) to every package. The simulator selects the mode with the shortest full decode duration, including PCIe transfers and pipeline fill and drain, among modes that fit in HBM on every chiplet. A mode is unsupported if any package has fewer layers than the mode requires pipeline stages.
+CASCADE distributes consecutive layers across the packages. Each candidate applies one mode (TP, PP, TP+CP, or TP+PP) to every package. Its total PP degree is the package count multiplied by the PP degree within each package. The simulator selects the mode with the shortest full decode duration, including PCIe transfers and pipeline fill and drain, among modes that fit in HBM on every chiplet. A mode is unsupported if any package has fewer layers than the mode requires pipeline stages.
 
 Activations cross PCIe when the next stage is on a different package. Token IDs travel back along the chain for the next decode step. Transfers include local D2D routes between the stages and PCIe ports. TP and CP collectives stay inside each package. The stage and system summaries report inter-package PCIe service time during decode.
 
@@ -272,6 +274,8 @@ CASCADE decode uses `--gemm-tile-m 16 --gemm-tile-n 64 --gemm-tile-k 64` by defa
 For grouped MoE GEMMs, the model applies the M tile to each expert's token count. Expected routing uses the per-expert binomial distribution. Maximum-distinct routing distributes the assignments evenly among the maximum number of active experts. Reloads add to the operation's HBM traffic and any applicable weight conversion. Resident weight capacity is calculated from the stored shard.
 
 ### PP stage boundaries
+
+In single- and multi-package CASCADE runs, each candidate splits the batch into `min(batch size, total PP degree)` microbatches. Microbatch sizes differ by at most one request. For example, batch 3 with PP4 uses three one-request microbatches, and batch 8 with TP+CP across eight packages uses eight one-request microbatches.
 
 An activation is relayed to the next stage and broadcast to its TP ranks along the physical links. The schedule reserves directed D2D or PCIe hops and endpoint DMA for reads and writes. A microbatch starts at the later of its arrival and the receiving stage's availability. Endpoint DMA uses one PE's share of the chiplet HBM rate. Its reservations share a calendar with other messages at the same endpoint. The stage-level timing approximates contention with PE memory traffic and intra-stage collectives.
 

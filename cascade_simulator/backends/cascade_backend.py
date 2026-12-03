@@ -173,11 +173,6 @@ def split_batch(batch, count):
     return tuple(width + (i < extra) for i in range(count))
 
 
-def multi_microbatches(batch, topology, devices):
-    stages = devices * len(topology.clusters)
-    return split_batch(batch, stages if batch >= stages else 1)
-
-
 def multi_layout(mode, model, batch, topology, devices):
     groups, cp = package_stages(mode, model, topology)
     stages, layers = [], []
@@ -186,19 +181,15 @@ def multi_layout(mode, model, batch, topology, devices):
     for device, package_layers in enumerate(packages):
         layers.extend(split_contiguous(package_layers, len(groups)))
         stages.extend(tuple(device * ranks + node for node in group) for group in groups)
-    return tuple(stages), cp, multi_microbatches(batch, topology, devices), tuple(layers)
+    return tuple(stages), cp, split_batch(batch, min(batch, len(stages))), tuple(layers)
 
 
 def mode_layout(mode, model, batch, topology=DEFAULT_TOPOLOGY, devices=1):
     if devices > 1:
         return multi_layout(mode, model, batch, topology, devices)
     stages, cp = package_stages(mode, model, topology)
-    if mode == "tp+pp":
-        count = len(stages) if batch >= len(stages) else 1
-    else:
-        count = min(batch, len(stages))
     layers = split_contiguous(tuple(enumerate(model.spec.layers, 1)), len(stages))
-    return stages, cp, split_batch(batch, count), layers
+    return stages, cp, split_batch(batch, min(batch, len(stages))), layers
 
 
 def split_width(width, tp, storage, rank=0):
