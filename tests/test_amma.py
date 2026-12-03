@@ -4,10 +4,11 @@ import math
 import unittest
 from dataclasses import replace
 
-from cascade_simulator.backends.amma_backend import MESH, device_counts
+from cascade_simulator.backends.amma_backend import D2DLink, MESH, attention_result, attention_waves, device_counts
 from cascade_simulator.backends.cascade_backend import Network
-from cascade_simulator.simulator import Workload, simulate
 from cascade_simulator.backends.rubin_backend import UnsupportedPartitionError
+from cascade_simulator.cascade_attention import AttentionOptions
+from cascade_simulator.simulator import AMMA_CHIPLET_PROFILE, Workload, resolve_model, simulate
 
 
 class AmmaRubinTests(unittest.TestCase):
@@ -75,6 +76,40 @@ class AmmaRubinTests(unittest.TestCase):
         self.assertGreater(low["decode"]["latency_ms"], 0)
         self.assertEqual(low["amma_parameters"]["tensor_tflops"], 1536)
         self.assertEqual(low["amma_parameters"]["kv_cache_tensor_tflops"], 3072)
+
+    def test_short_kv_blocks_increase_simd_work_at_equal_hbm_traffic(self):
+        model = resolve_model("glm-4.5-air")
+        chip = AMMA_CHIPLET_PROFILE.configure("bf16")
+        small = attention_waves(model, chip, 4, AttentionOptions(tile_size=8, softmax_tops=24))
+        large = attention_waves(model, chip, 4, AttentionOptions(tile_size=128, softmax_tops=24))
+        small_service, small_latency = attention_result(small, 12_500)
+        large_service, large_latency = attention_result(large, 12_500)
+        self.assertEqual(small_service.kv_read, large_service.kv_read)
+        self.assertGreater(small_service.update, 10 * large_service.update)
+        self.assertEqual(small_service.bottleneck, "vector")
+        self.assertEqual(large_service.bottleneck, "hbm")
+        self.assertGreater(small_latency, large_latency)
+
+    def test_amma_d2d_overrides_change_only_mesh_transfers(self):
+        workload = Workload(128, 133, 2)
+        settings = dict(accelerator="amma+rubin", devices=(2, 2), prefill=True)
+        baseline, _ = simulate(workload, **settings)
+        for link in (D2DLink(gbps=750), D2DLink(hop_ns=30)):
+            with self.subTest(link=link):
+                changed, _ = simulate(workload, amma_d2d=link, **settings)
+                system = changed["system"]
+                self.assertEqual(system["d2d_gbps_per_direction"], link.gbps)
+                self.assertEqual(system["d2d_hop_ns"], link.hop_ns)
+                links = system["communication"]
+                base_links = baseline["system"]["communication"]
+                self.assertEqual(links["d2d"]["bytes"], base_links["d2d"]["bytes"])
+                self.assertGreater(links["d2d"]["ms"], base_links["d2d"]["ms"])
+                for channel in ("pcie_p2p", "pcie_host", "nvlink"):
+                    self.assertEqual(links[channel], base_links[channel])
+                self.assertEqual(changed["amma_parameters"]["last_step_attention"],
+                                 baseline["amma_parameters"]["last_step_attention"])
+                self.assertGreater(changed["decode"]["latency_ms"], baseline["decode"]["latency_ms"])
+                self.assertGreater(changed["kv_handoff"]["d2d_ms"], baseline["kv_handoff"]["d2d_ms"])
 
     def test_prefill_hands_prompt_cache_to_amma_only(self):
         summary, rows = simulate(Workload(128, 133, 2), accelerator="amma+rubin", devices=(2, 1), prefill=True)

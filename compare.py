@@ -8,7 +8,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from cascade_simulator.backends.amma_backend import ACCELERATOR as AMMA_RUBIN, device_counts
+from cascade_simulator.backends.amma_backend import ACCELERATOR as AMMA_RUBIN, D2D_OPTIONS, device_counts
 from cascade_simulator.cascade_attention import ATTENTION_OPTIONS
 from cascade_simulator.cascade_gemm import GEMM_OPTIONS
 from cascade_simulator.simulator import (CASCADE_NETWORK_OPTIONS, RUBIN_NETWORK_OPTIONS, UNSUPPORTED_CONFIGURATION_EXIT,
@@ -71,6 +71,7 @@ def load_cases(path):
         inherited = {key: value for key, value in common.items()
                      if (accelerator == "cascade" or key not in (*CASCADE_NETWORK_OPTIONS, *ATTENTION_OPTIONS,
                                                                  *GEMM_OPTIONS))
+                     and (accelerator == AMMA_RUBIN or key not in D2D_OPTIONS)
                      and (multi_rubin or key not in RUBIN_NETWORK_OPTIONS)}
         commands[name] = (accelerator, cli_arguments({**inherited, **options}))
     return config, commands

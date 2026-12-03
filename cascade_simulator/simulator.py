@@ -517,7 +517,7 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
              kv_cache_stored_precision=None, kv_cache_compute_precision=None, gpu_overrides=None,
              precision=None, expert_routing=DEFAULT_EXPERT_ROUTING, cascade_network=Network(), devices=1,
              nvlink_gbps=DEFAULT_NVLINK_GBPS, nvlink_hop_ns=DEFAULT_NVLINK_HOP_NS, prefill=False,
-             attention_options=AttentionOptions(), gemm_tile=GemmTile()):
+             attention_options=AttentionOptions(), gemm_tile=GemmTile(), amma_d2d=amma.D2DLink()):
     counts = amma.device_counts(devices, accelerator)
     hybrid = accelerator == amma.ACCELERATOR
     devices = sum(counts) if hybrid else counts
@@ -589,7 +589,7 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
                        reserve_gb=.125,
                        kv_cache_tensor_tflops=AMMA_CHIPLET_PROFILE.tensor_rate(model.kv_cache_compute_precision))
         decode, memory, settings, first_ms, last_ms, path = amma.simulate_decode(
-            model, workload, chip, gpu, mapping, cascade_network, nvlink, prefill=prefill)
+            model, workload, chip, gpu, mapping, cascade_network, nvlink, d2d_link=amma_d2d, prefill=prefill)
         decode_ms = math.fsum(row["latency_ms"] for row in decode)
         decode_power = chip.decode_power_w * mapping.amma_devices + gpu.decode_power_w * mapping.rubin_devices
         accelerator_report = {
@@ -630,7 +630,7 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
                       amma_inter_package_link="pcie-p2p" if mapping.amma_devices > 1 else None,
                       rubin_inter_gpu_link="nvlink" if nvlink else None,
                       pcie_gbps_per_direction=cascade_network.pcie_gbps, pcie_leg_ns=cascade_network.pcie_hop_ns,
-                      d2d_gbps_per_direction=amma.D2D_GBPS, d2d_hop_ns=amma.D2D_HOP_NS,
+                      d2d_gbps_per_direction=amma_d2d.gbps, d2d_hop_ns=amma_d2d.hop_ns,
                       nvlink_gbps_per_direction=nvlink.nvlink_gbps if nvlink else None,
                       nvlink_round_ns=nvlink.hop_ns if nvlink else None,
                       communication={link: {"ms": math.fsum(row[f"{link}_ms"] for row in decode),
@@ -851,6 +851,11 @@ def main():
     settings.add_argument("--prefill-query-tile", type=int, default=Options.prefill_query_tile)
     settings.add_argument("--overlap-prefill-kv-write", action="store_true")
     add_network_arguments(parser)
+    amma_links = parser.add_argument_group("AMMA package links")
+    amma_links.add_argument("--amma-d2d-gbps", type=float,
+                            help=f"GB/s per AMMA mesh link direction (default: {amma.D2D_GBPS})")
+    amma_links.add_argument("--amma-d2d-hop-ns", type=float,
+                            help=f"Latency per AMMA mesh hop (default: {amma.D2D_HOP_NS} ns)")
     add_attention_arguments(parser)
     add_gemm_arguments(parser)
     nvlink = parser.add_argument_group("Rubin NVLink")
@@ -874,6 +879,10 @@ def main():
                            if getattr(args, key.replace("-", "_")) is not None]
         if cascade_options:
             parser.error(f"CASCADE-only options: {', '.join(cascade_options)}")
+    if accelerator != amma.ACCELERATOR and any(
+        getattr(args, key.replace("-", "_")) is not None for key in amma.D2D_OPTIONS
+    ):
+        parser.error("AMMA D2D options require --accelerator amma+rubin")
     rubin_count = devices[1] if accelerator == amma.ACCELERATOR else devices if accelerator == "rubin" else 0
     if rubin_count < 2 and any(
         getattr(args, key.replace("-", "_")) is not None for key in RUBIN_NETWORK_OPTIONS
@@ -894,6 +903,10 @@ def main():
         gpu_overrides = {field: getattr(args, field) for field in asdict(GPU())
                          if getattr(args, field) is not None}
         options = Options(args.prefill_chunk_size, args.prefill_query_tile, args.overlap_prefill_kv_write)
+        amma_d2d = amma.D2DLink(
+            gbps=amma.D2D_GBPS if args.amma_d2d_gbps is None else args.amma_d2d_gbps,
+            hop_ns=amma.D2D_HOP_NS if args.amma_d2d_hop_ns is None else args.amma_d2d_hop_ns,
+        )
         summary, rows = simulate(
             workload, options=options, model_name=args.model, accelerator=accelerator,
             stored_precision=args.stored_precision, compute_precision=args.compute_precision,
@@ -903,7 +916,7 @@ def main():
             devices=devices, nvlink_gbps=DEFAULT_NVLINK_GBPS if args.nvlink_gbps is None else args.nvlink_gbps,
             nvlink_hop_ns=DEFAULT_NVLINK_HOP_NS if args.nvlink_hop_ns is None else args.nvlink_hop_ns,
             prefill=args.prefill == "on", attention_options=attention_from_arguments(args),
-            gemm_tile=gemm_from_arguments(args))
+            gemm_tile=gemm_from_arguments(args), amma_d2d=amma_d2d)
         directory = create_run_directory(started_at, args.run_name, args.runs_dir, args.out_dir)
         try:
             summary["run"] = {
