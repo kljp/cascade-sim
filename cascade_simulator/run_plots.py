@@ -185,7 +185,8 @@ def write_dse_plot(directory, results, modes):
     lengths = tuple(dict.fromkeys(row[length_key] for row in results))
     fixed = length_key == "context_length"
     figure = Figure(figsize=(max(5, 3.6 * len(lengths)), 3.0 * len(groups) + .8), layout="constrained")
-    measure = "One isolated decode step" if fixed else "Final sequence length"
+    measure = "Fixed-context completion interval" if fixed else "Final sequence length"
+    throughput_key = "last_step_tps" if fixed else "decode_tps"
     figure.suptitle(f"CASCADE parallelism DSE | {measure}")
     axes = figure.subplots(len(groups), len(lengths), squeeze=False, sharey="row")
     for r, (model, policy) in enumerate(groups):
@@ -196,7 +197,7 @@ def write_dse_plot(directory, results, modes):
             batches = [row["batch_size"] for row in points]
             for mode in modes:
                 candidates = [next(k for k in row["candidates"] if k["parallelism"] == mode) for row in points]
-                values = [k["decode_tps"] if k["status"] == "ok" else float("nan") for k in candidates]
+                values = [k[throughput_key] if k["status"] == "ok" else float("nan") for k in candidates]
                 axis.plot(batches, values, marker="o", markersize=4, color=DSE_COLORS[mode], label=mode.upper())
             axis.scatter(batches, [row["decode_tps"] if row["status"] == "ok" else float("nan")
                                    for row in points], marker="*", s=75, color="#111827",

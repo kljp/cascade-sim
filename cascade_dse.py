@@ -19,6 +19,7 @@ from cascade_simulator.run_reporting import create_run_directory, display_number
 BATCH_SIZES = (1, 2, 4, 8, 16, 32)
 FINAL_SEQUENCE_LENGTHS = (12_500, 25_000, 50_000, 100_000)
 INPUT_SEQUENCE_LENGTH = 1024
+CONTEXT_REPEATS = 2
 
 
 def sweep(models, precision, expert_routing="both", *, batch_sizes=BATCH_SIZES,
@@ -27,6 +28,8 @@ def sweep(models, precision, expert_routing="both", *, batch_sizes=BATCH_SIZES,
     results = []
     chiplet_count = len(network.topology.chiplets)
     policies = EXPERT_ROUTING_MODES if expert_routing == "both" else (expert_routing,)
+    latency_key = "last_step_ms" if fixed_context else "decode_latency_ms"
+    throughput_key = "last_step_tps" if fixed_context else "decode_tps"
     for key in models:
         model_by_policy = {policy: resolve_model(key, precision=precision, expert_routing=policy)
                            for policy in policies}
@@ -34,23 +37,25 @@ def sweep(models, precision, expert_routing="both", *, batch_sizes=BATCH_SIZES,
         chip = cascade_profile(model_by_policy[policies[0]].compute_precision, chiplet_count)
         for length in FINAL_SEQUENCE_LENGTHS:
             for batch in batch_sizes:
-                workload = (Workload(None, None, batch, context_length=length) if fixed_context else
+                workload = (Workload(None, None, batch, context_length=length, context_repeats=CONTEXT_REPEATS)
+                            if fixed_context else
                             Workload(INPUT_SEQUENCE_LENGTH, length, batch))
                 if (workload.final_cache_context if fixed_context else length) > spec.max_context:
                     raise ValueError(f"{spec.name} supports up to {spec.max_context:,} context tokens")
                 for policy, model in model_by_policy.items():
                     candidates, best = evaluate(model, workload, chip, network, attention_options=attention_options,
                                                 gemm_tile=gemm_tile)
-                    selected = (best[0]["parallelism"] if best and best[0]["status"] == "ok" else None)
+                    winner = best[0] if best and best[0]["status"] == "ok" else None
                     results.append({
                         "model": spec.name, "model_id": key,
                         "precision_preset": precision, "expert_routing": policy,
                         "chiplets": chiplet_count, **workload.report(),
                         "precision": model.precision_report(),
-                        "status": "ok" if selected else "oom" if best else "unsupported",
-                        "selected_parallelism": selected,
-                        "decode_tps": best[0]["decode_tps"] if selected else None,
-                        "decode_latency_ms": best[0]["decode_latency_ms"] if selected else None,
+                        "status": "ok" if winner else "oom" if best else "unsupported",
+                        "selected_parallelism": winner["parallelism"] if winner else None,
+                        "decode_tps": winner[throughput_key] if winner else None,
+                        "decode_latency_ms": winner[latency_key] if winner else None,
+                        "first_step_ms": winner["first_step_ms"] if winner else None,
                         "candidates": [{k: v for k, v in row.items() if k not in ("stages", "handoff")}
                                        for row in candidates],
                     })
@@ -61,7 +66,7 @@ def candidate_rows(results):
     for point in results:
         context = {k: v for k, v in point.items() if k in
                    ("model", "model_id", "precision_preset", "expert_routing", "input_seq_len",
-                    "final_seq_len", "context_length", "batch_size", "chiplets")}
+                    "final_seq_len", "context_length", "context_repeats", "batch_size", "chiplets")}
         for candidate in point["candidates"]:
             yield {**context, **candidate,
                    "selected": candidate["parallelism"] == point["selected_parallelism"]}
@@ -76,11 +81,13 @@ def format_sweep(results, directory, precision, routing, attention_options=Atten
         groups[row["model"], row[length_key], row["batch_size"]].append(row)
     length_label = "Cached context" if fixed else "Final length"
     header = f"{'Model':<22} {length_label:>14} {'Batch':>5}"
-    columns = "".join(f" | {name:<13} {'TPS':>10} {'ms':>11}" for name in policies)
+    timing_columns = f"{'Interval ms':>11} {'First ms':>10}" if fixed else f"{'Total ms':>11}"
+    columns = "".join(f" | {name:<13} {'TPS':>10} {timing_columns}" for name in policies)
     lines = [
         f"CASCADE parallelism DSE — {len(results)} workloads, {len(MODES)} candidates each",
         f"Chiplets: {results[0]['chiplets']} | Precision: {precision} | Expert routing: {routing}",
-        "Timing: one isolated decode step with prefill off" if fixed else f"Prompt: {INPUT_SEQUENCE_LENGTH:,}",
+        "Timing: completion interval between two steps at the same context" if fixed
+        else f"Prompt: {INPUT_SEQUENCE_LENGTH:,}",
         f"Attention: {attention_options.tile_size} KV tokens per tile | "
         f"Array softmax: {attention_options.softmax_tops:g} TOPS/chiplet | "
         f"Tile overlap: {'on' if attention_options.overlap else 'off'}",
@@ -90,7 +97,8 @@ def format_sweep(results, directory, precision, routing, attention_options=Atten
     for (model, length, batch), points in groups.items():
         choices = "".join(
             f" | {r['selected_parallelism'] or r['status'].upper():<13} "
-            f"{display_number(r['decode_tps']):>10} {display_number(r['decode_latency_ms']):>11}" for r in points)
+            f"{display_number(r['decode_tps']):>10} {display_number(r['decode_latency_ms']):>11}"
+            + (f" {display_number(r['first_step_ms']):>10}" if fixed else "") for r in points)
         lines.append(f"{model:<22} {length:>14,} {batch:>5}" + choices)
     return "\n".join(lines)
 
@@ -103,7 +111,7 @@ def main():
                         help="Expert routing policies to sweep (default: both)")
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--context-length", dest="fixed_context", action="store_true",
-                        help="Measure one decode step per preset cached context (default)")
+                        help="Measure the interval between two steps at each preset cached context (default)")
     timing.add_argument("--final-seq-len", dest="fixed_context", action="store_false",
                         help="Measure all decode steps up to each preset final sequence length")
     parser.set_defaults(fixed_context=True)
@@ -138,7 +146,7 @@ def main():
                 "precision_preset": args.precision,
                 "expert_routing": args.expert_routing,
                 "expert_routing_modes": tuple(dict.fromkeys(r["expert_routing"] for r in points)),
-                **({"context_lengths": FINAL_SEQUENCE_LENGTHS, "prefill": "off"}
+                **({"context_lengths": FINAL_SEQUENCE_LENGTHS, "context_repeats": CONTEXT_REPEATS, "prefill": "off"}
                    if args.fixed_context else {"input_seq_len": INPUT_SEQUENCE_LENGTH,
                                                "final_sequence_lengths": FINAL_SEQUENCE_LENGTHS}),
                 "batch_sizes": BATCH_SIZES, "modes": MODES,
@@ -146,7 +154,7 @@ def main():
                 "chiplet": asdict(cascade_profile("bf16", chiplet_count)),
                 "cascade_attention": attention_options.report(cascade_profile("bf16", chiplet_count)),
                 "cascade_gemm_tile": gemm_tile.report(),
-                "selection_metric": ("minimum isolated decode step latency among feasible candidates"
+                "selection_metric": ("minimum fixed-context completion interval among feasible candidates"
                                      if args.fixed_context else
                                      "minimum full decode latency among feasible candidates"),
                 "results": points,

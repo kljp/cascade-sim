@@ -117,7 +117,7 @@ To redraw the comparison using the saved results, run `python3 compare.py --repl
 
 ## CASCADE parallelism sweep
 
-Run a design space exploration across the three models and six batch sizes (1, 2, 4, 8, 16, 32). By default, the sweep measures one isolated decode step at each cached context length (12,500, 25,000, 50,000, 100,000). Each measurement includes pipeline fill and ends when the final microbatch completes.
+Run a design space exploration across the three models and six batch sizes (1, 2, 4, 8, 16, 32). By default, the sweep runs two consecutive decode steps at each cached context length (12,500, 25,000, 50,000, 100,000). Both steps use the same context. Each batch completes when its final microbatch completes.
 
 ```bash
 python3 cascade_dse.py --chiplets 16
@@ -125,7 +125,9 @@ python3 cascade_dse.py --chiplets 16 --context-length
 python3 cascade_dse.py --chiplets 16 --final-seq-len
 ```
 
-Both modes use the same four preset lengths. `--context-length` uses each length as the cached context before one decode step. `--final-seq-len` uses each length as the final sequence length and measures the entire decode interval from a 1,024-token prompt. The final length includes prompt and generated tokens. The flags are mutually exclusive. The SVG shows step TPS in context mode and mean decode TPS in final-sequence mode.
+Both modes use the same four preset lengths. `--context-length` ranks candidates by the interval between the first and second batch completions. It computes TPS as batch size divided by that interval and reports first-batch latency separately. The candidate CSV includes `first_step_ms` for first-batch latency and `last_step_ms` and `last_step_tps` for the completion interval and its throughput. Candidate `decode_latency_ms` and `decode_tps` describe the complete two-step run.
+
+`--final-seq-len` uses each length as the final sequence length and measures the entire decode interval from a 1,024-token prompt. The final length includes prompt and generated tokens. The flags are mutually exclusive. The SVG shows completion-interval TPS in context mode and mean decode TPS in final-sequence mode.
 
 The sweep defaults to BF16 and both the `expected` and `max-distinct` routing policies. It reports the policies side by side in the terminal and shows them in the SVG. The full grid contains 144 workload-policy results and 576 candidate rows. Outputs are `dse_summary.json`, `dse_results.csv`, and `parallelism_dse.svg`. The SVG shows OOM candidates as gaps. Pass `--model` to limit the sweep to one model, `--expert-routing` to use one policy, or `--precision original` to use the models' original storage formats. Attention and GEMM tile flags apply to both timing modes.
 

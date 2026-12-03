@@ -289,15 +289,27 @@ class CascadeTests(unittest.TestCase):
         self.assertEqual(len(rows), 16)
         self.assertEqual({r["expert_routing"] for r in rows}, {"expected", "max-distinct"})
         self.assertEqual({r["context_length"] for r in rows}, {100_000})
+        self.assertEqual({r["context_repeats"] for r in rows}, {2})
         for point in points:
             feasible = [c for c in point["candidates"] if c["status"] == "ok"]
             self.assertEqual(set(c["parallelism"] for c in point["candidates"]), set(MODES))
             if feasible:
                 self.assertAlmostEqual(point["decode_latency_ms"],
-                                       min(c["decode_latency_ms"] for c in feasible))
+                                       min(c["last_step_ms"] for c in feasible))
             else:
                 self.assertIsNone(point["selected_parallelism"])
         self.assertEqual(points[-1]["status"], "oom")
+
+    def test_fixed_context_dse_ranks_by_completion_interval(self):
+        with patch("cascade_dse.FINAL_SEQUENCE_LENGTHS", (25_000,)):
+            (point,) = sweep(("gpt-oss-120b",), "bf16", "max-distinct", batch_sizes=(32,))
+        candidates = {c["parallelism"]: c for c in point["candidates"]}
+        tp_cp, tp_pp = candidates["tp+cp"], candidates["tp+pp"]
+        self.assertGreater(tp_pp["first_step_ms"], tp_cp["first_step_ms"])
+        self.assertLess(tp_pp["last_step_ms"], tp_cp["last_step_ms"])
+        self.assertEqual(point["selected_parallelism"], "tp+pp")
+        self.assertEqual(point["first_step_ms"], tp_pp["first_step_ms"])
+        self.assertAlmostEqual(point["decode_tps"], 32_000 / tp_pp["last_step_ms"])
 
     def test_gemm_tiles_charge_weight_and_activation_rereads(self):
         model = resolve_model("gpt-oss-120b")
