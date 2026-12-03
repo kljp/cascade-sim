@@ -19,6 +19,7 @@ SRAM_PER_CORE = 32 * 1024
 KV_BLOCKS = {"GPT-OSS-120B": 32, "Qwen3-30B-A3B": 16, "GLM-4.5-Air": 8}
 D2D_GBPS = 1500
 D2D_HOP_NS = 15
+D2D_OPTIONS = ("amma-d2d-gbps", "amma-d2d-hop-ns")
 GB = 10**9
 MS = 1000
 
@@ -28,6 +29,18 @@ BRIDGES += tuple((4 + col, 8 + col) for col in range(4))
 MESH = Topology(2, 2, DEFAULT_TOPOLOGY.clusters, BRIDGES, ())
 ALL_CHIPLETS = tuple(MESH.chiplets)
 LINKS = ("d2d", "pcie_p2p", "pcie_host", "nvlink")
+
+
+@dataclass(frozen=True)
+class D2DLink:
+    gbps: float = D2D_GBPS
+    hop_ns: float = D2D_HOP_NS
+
+    def __post_init__(self):
+        if not math.isfinite(self.gbps) or self.gbps <= 0:
+            raise ValueError("AMMA D2D bandwidth must be finite and positive")
+        if not math.isfinite(self.hop_ns) or self.hop_ns < 0:
+            raise ValueError("AMMA D2D hop latency must be finite and nonnegative")
 
 
 def device_counts(devices, accelerator):
@@ -64,7 +77,7 @@ def mesh_tree(group):
     return tuple(levels)
 
 
-def mesh_collective(group, size, *, sharded=False):
+def mesh_collective(group, size, *, link=D2DLink(), sharded=False):
     """Price tree broadcast or reduction; sharded transfers carry subtree fragments."""
     levels = mesh_tree(group)
     subtree = Counter(dict.fromkeys(group, 1))
@@ -72,7 +85,7 @@ def mesh_collective(group, size, *, sharded=False):
     total_bytes = 0
     for edges in reversed(levels):
         messages = [(edge, size * (subtree[edge[1]] if sharded else 1)) for edge in edges]
-        seconds += MESH.communication_round(messages, D2D_GBPS * GB, D2D_HOP_NS * 1e-9)
+        seconds += MESH.communication_round(messages, link.gbps * GB, link.hop_ns * 1e-9)
         total_bytes += sum(payload for _, payload in messages)
         for parent, child in edges:
             subtree[parent] += subtree[child]
@@ -223,7 +236,7 @@ def fixed_rows(layer, kind, actions, calls):
                       compute_calls=action.compute_calls * calls, memory_calls=action.memory_calls * calls)
 
 
-def kv_handoff(model, chip, network, mapping, workload):
+def kv_handoff(model, chip, network, mapping, workload, *, d2d_link=D2DLink()):
     slots = sum(min(workload.cached_context, model.spec.window) if kind == "sliding" else workload.cached_context
                 for kind in model.spec.layers)
     per_head = workload.batch_size * slots * (model.kv_cache_bytes_per_token // model.spec.kv_heads)
@@ -235,7 +248,7 @@ def kv_handoff(model, chip, network, mapping, workload):
     host = pcie_transfer("prompt_kv_host", "pcie_host", total, network, 1, host_staged=True)
     p2p = pcie_transfer("prompt_kv_p2p", "pcie_p2p", per_head * mapping.tp, network, mapping.amma_devices - 1)
     # Weight each routed edge by the shard destined for each downstream chiplet.
-    _, d2d_s = mesh_collective(ALL_CHIPLETS, largest, sharded=True)
+    _, d2d_s = mesh_collective(ALL_CHIPLETS, largest, link=d2d_link, sharded=True)
     write_s = largest / (chip.hbm_tbps * chip.hbm_efficiency * 1e12)
     return {"latency_ms": MS * (host.seconds + p2p.seconds + max(d2d_s, write_s)),
             "pcie_bytes": host.size + p2p.size, "pcie_ms": MS * (host.seconds + p2p.seconds),
@@ -243,7 +256,7 @@ def kv_handoff(model, chip, network, mapping, workload):
             "d2d_ms": d2d_s * MS, "hbm_write_ms": write_s * MS}
 
 
-def simulate_decode(model, workload, chip, rubin, mapping, network, nvlink, *, prefill=False):
+def simulate_decode(model, workload, chip, rubin, mapping, network, nvlink, *, d2d_link=D2DLink(), prefill=False):
     spec = model.spec
     batch, steps = workload.batch_size, workload.decode_steps
     cp = mapping.cp
@@ -282,7 +295,7 @@ def simulate_decode(model, workload, chip, rubin, mapping, network, nvlink, *, p
     cp_group = mapping.cp_group
 
     def d2d(name, group, payload, *, sharded=False):
-        byte_count, seconds = mesh_collective(group, payload, sharded=sharded)
+        byte_count, seconds = mesh_collective(group, payload, link=d2d_link, sharded=sharded)
         return "amma", Transfer(name, "d2d", byte_count, seconds)
 
     def p2p(name):
@@ -307,8 +320,8 @@ def simulate_decode(model, workload, chip, rubin, mapping, network, nvlink, *, p
         prefix.insert(1, p2p("amma_pcie_input_broadcast"))
     if cp > 1:
         shard_bytes = batch * (qkv_width // cp) * BF16
-        gathered, gather_s = mesh_collective(cp_group, shard_bytes, sharded=True)
-        broadcast, broadcast_s = mesh_collective(cp_group, shard_bytes * cp)
+        gathered, gather_s = mesh_collective(cp_group, shard_bytes, link=d2d_link, sharded=True)
+        broadcast, broadcast_s = mesh_collective(cp_group, shard_bytes * cp, link=d2d_link)
         prefix.append(("amma", Transfer("amma_cp_qkv_all_gather", "d2d",
                                         gathered + broadcast, gather_s + broadcast_s)))
     qk = q_width + spec.head_dim
@@ -405,5 +418,5 @@ def simulate_decode(model, workload, chip, rubin, mapping, network, nvlink, *, p
     fixed_ms = math.fsum(item["latency_ms"] if item["operation"] != "gqa_attention" else item["launch_ms"]
                          for item in rows) / steps
     settings["last_step_attention"] = summaries
-    handoff = kv_handoff(model, chip, network, mapping, workload) if prefill else None
+    handoff = kv_handoff(model, chip, network, mapping, workload, d2d_link=d2d_link) if prefill else None
     return rows, memory, settings, fixed_ms + first_attention_s * MS, fixed_ms + last_attention_s * MS, handoff
