@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass
 from typing import NamedTuple
 
-from model_profiles import BF16, INT32, PRECISION_BITS
+from cascade_simulator.model_profiles import BF16, INT32, PRECISION_BITS
 
 
 ATTENTION_OPTIONS = ("attention-tile-size", "attention-softmax-tops", "attention-reduction-gops",

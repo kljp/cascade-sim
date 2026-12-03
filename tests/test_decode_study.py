@@ -1,12 +1,13 @@
 """Verify fixed-context studies, extrapolation, and service-time accounting."""
 
 import csv
+import json
 import math
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from cascade_sim import Workload, simulate
+from cascade_simulator.simulator import Workload, simulate
 from decode_study import REPEATS, run_study, study_points
 
 
@@ -51,9 +52,18 @@ class DecodeStudyTests(unittest.TestCase):
                         and r["sweep"] == "strong")
             self.assertGreater(case["pp_feedback_service_ms_per_step"], 0)
             self.assertEqual(case["layer_service_ms_per_step"],
-                             math.fsum(breakdown[case["case_id"]].values()) / REPEATS)
+                             math.fsum(breakdown[case["case_id"]].values()))
             raw = directory / "runs" / case["case_id"] / "operation_breakdown.csv"
             self.assertTrue(raw.is_file())
+            raw_summary = json.loads(raw.with_name("summary.json").read_text())
+            decode = raw_summary["decode"]
+            self.assertEqual(decode["steps"], 2)
+            self.assertEqual(decode["steps"], REPEATS)
+            self.assertAlmostEqual(case["decode_step_ms"], decode["latency_ms"] - decode["first_step_ms"])
+            self.assertAlmostEqual(case["decode_tps"], 1000 * case["batch_size"] / case["decode_step_ms"])
+            selected = next(item for item in raw_summary["parallelism_candidates"]
+                            if item["parallelism"] == case["mapping"])
+            self.assertEqual(case["pp_feedback_service_ms_per_step"], selected["pp_feedback_service_ms"])
             with (directory / "latency_breakdown.csv").open() as stream:
                 categories = [r for r in csv.DictReader(stream)
                               if r["case_id"] == case["case_id"] and r["layer"] == "1"]

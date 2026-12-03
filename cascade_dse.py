@@ -8,13 +8,13 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from cascade_attention import AttentionOptions, add_attention_arguments, attention_from_arguments
-from cascade_backend import MODES, Network, evaluate
-from cascade_gemm import GemmTile, add_gemm_arguments, gemm_from_arguments
-from cascade_sim import (PRECISION_PRESETS, Workload, add_network_arguments, cascade_profile,
+from cascade_simulator.cascade_attention import AttentionOptions, add_attention_arguments, attention_from_arguments
+from cascade_simulator.backends.cascade_backend import MODES, Network, evaluate
+from cascade_simulator.cascade_gemm import GemmTile, add_gemm_arguments, gemm_from_arguments
+from cascade_simulator.simulator import (PRECISION_PRESETS, Workload, add_network_arguments, cascade_profile,
                          network_from_arguments, resolve_model, write_csv)
-from model_profiles import EXPERT_ROUTING_MODES, MODEL_PROFILES
-from run_reporting import create_run_directory, display_number
+from cascade_simulator.model_profiles import EXPERT_ROUTING_MODES, MODEL_PROFILES
+from cascade_simulator.run_reporting import create_run_directory, display_number
 
 BATCH_SIZES = (1, 2, 4, 8, 16, 32)
 FINAL_SEQUENCE_LENGTHS = (12_500, 25_000, 50_000, 100_000)
@@ -112,7 +112,7 @@ def main():
     args = parser.parse_args()
     started = datetime.now(timezone.utc)
     try:
-        from run_plots import write_dse_plot
+        from cascade_simulator.run_plots import write_dse_plot
     except ModuleNotFoundError as error:
         if error.name != "matplotlib":
             raise

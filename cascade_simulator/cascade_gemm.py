@@ -4,8 +4,8 @@ import math
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 
-from cascade_attention import PES_PER_CHIPLET, SRAM_PER_PE
-from model_profiles import BF16, INT32, PRECISION_BITS, matrix_bytes
+from cascade_simulator.cascade_attention import PES_PER_CHIPLET, SRAM_PER_PE
+from cascade_simulator.model_profiles import BF16, INT32, PRECISION_BITS, matrix_bytes
 
 GEMM_OPTIONS = ("gemm-tile-m", "gemm-tile-n", "gemm-tile-k")
 

@@ -10,12 +10,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from cascade_dse import BATCH_SIZES, FINAL_SEQUENCE_LENGTHS
-from cascade_sim import (PRECISION_PRESETS, Workload, simulate, write_csv, write_reports)
-from model_profiles import EXPERT_ROUTING_MODES, MODEL_PROFILES
-from rubin_backend import UnsupportedPartitionError
-from run_reporting import create_run_directory, display_number, run_name
+from cascade_simulator.simulator import (PRECISION_PRESETS, Workload, simulate, write_csv, write_reports)
+from cascade_simulator.model_profiles import EXPERT_ROUTING_MODES, MODEL_PROFILES
+from cascade_simulator.backends.rubin_backend import UnsupportedPartitionError
+from cascade_simulator.run_reporting import create_run_directory, display_number, run_name
 
-REPEATS = 32
+REPEATS = 2
 DEVICES = (1, 2, 4, 8)
 REFERENCE_CONTEXT = 100_000
 REFERENCE_BATCH = {"gpt-oss-120b": 32, "qwen3-30b-a3b": 32, "glm-4.5-air": 8}
@@ -62,8 +62,8 @@ def operation_category(name):
     return "Other"
 
 
-def layer_services(rows, candidate):
-    """Collect per-layer service times including CASCADE's separately reported boundaries."""
+def layer_services(rows, candidate, steps):
+    """Collect per-layer service time for a representative completion interval."""
     kinds = {}
     services = defaultdict(Counter)
     for row in rows:
@@ -71,11 +71,12 @@ def layer_services(rows, candidate):
         if type(layer) is not int or row["phase"] != "decode":
             continue
         kinds[layer] = row["layer_type"]
-        services[layer][operation_category(row["operation"])] += row["latency_ms"]
+        services[layer][operation_category(row["operation"])] += row["latency_ms"] / steps
     if candidate and kinds:
         for stage in candidate["stages"]:
-            services[stage["layer_end"]]["Communication"] += stage["outgoing_pipeline_service_ms"]
-        services[max(kinds)]["Communication"] += candidate["pp_feedback_service_ms"]
+            services[stage["layer_end"]]["Communication"] += stage["outgoing_pipeline_service_ms"] / steps
+        # Feedback occurs between completions. The last iteration has no trailing feedback.
+        services[max(kinds)]["Communication"] += candidate["pp_feedback_service_ms"] / (steps - 1)
     return kinds, services
 
 
@@ -104,8 +105,8 @@ def result_row(model, batch, context, accelerator, devices, summary=None, reason
             mapping = f"TP{devices}"
         result.update(status=summary["status"], mapping=mapping, decode_power_w=decode["power_w"],
                       first_step_ms=decode["first_step_ms"], last_step_ms=decode["last_step_ms"])
-        if decode["first_step_ms"] is not None and decode["latency_ms"] is not None:
-            step_ms = (decode["latency_ms"] - decode["first_step_ms"]) / (decode["steps"] - 1)
+        step_ms = decode["last_step_ms"]
+        if step_ms is not None:
             tps = batch * 1000 / step_ms
             result.update(decode_step_ms=step_ms, decode_tps=tps, decode_tokens_per_joule=tps / decode["power_w"])
     return result
@@ -130,11 +131,12 @@ def run_case(directory, writer, model, batch, context, accelerator, devices, pre
     candidate = next((item for item in summary.get("parallelism_candidates", [])
                       if item["parallelism"] == expected), None)
     if candidate:
-        for name in ("pp_boundary_service_ms", "pp_boundary_exposed_ms", "pp_feedback_service_ms"):
-            result[f"{name}_per_step"] = candidate[name] / REPEATS
+        result.update(pp_boundary_service_ms_per_step=candidate["pp_boundary_service_ms"] / REPEATS,
+                      pp_boundary_exposed_ms_per_step=candidate["pp_boundary_exposed_last_step_ms"],
+                      pp_feedback_service_ms_per_step=candidate["pp_feedback_service_ms"] / (REPEATS - 1))
     result["case_id"] = case_id
     case_info = {key: result[key] for key in BREAKDOWN_FIELDS[:9]}
-    kinds, services = layer_services(rows, candidate)
+    kinds, services = layer_services(rows, candidate, REPEATS)
     totals = Counter()
     for layer, seconds in services.items():
         layer_total = math.fsum(seconds.values())
@@ -143,10 +145,10 @@ def run_case(directory, writer, model, batch, context, accelerator, devices, pre
             if value:
                 totals[category] += value
                 writer.writerow({**case_info, "layer": layer, "layer_type": kinds[layer], "category": category,
-                                 "service_ms_per_step": value / REPEATS,
+                                 "service_ms_per_step": value,
                                  "share_of_layer_pct": 100 * value / layer_total})
     if totals:
-        result["layer_service_ms_per_step"] = math.fsum(totals.values()) / REPEATS
+        result["layer_service_ms_per_step"] = math.fsum(totals.values())
     summary["study_measurement"] = result
     write_reports(directory / "runs" / case_id, json.dumps(summary, indent=2, allow_nan=False), rows)
     return result, totals
@@ -200,7 +202,7 @@ def main():
     parser.add_argument("--output-format", choices=("text", "json"), default="text")
     args = parser.parse_args()
     try:
-        from study_plots import write_study_plots
+        from cascade_simulator.study_plots import write_study_plots
     except ModuleNotFoundError as error:
         if error.name != "matplotlib":
             raise
@@ -215,7 +217,7 @@ def main():
             "precision_preset": args.precision, "expert_routing": args.expert_routing, "prefill": "off",
             "measurement": {"context_replays": REPEATS, "warmup_steps": 1,
                             "context_tokens_include_current_token": True,
-                            "throughput": "batch size divided by mean post-first-step completion interval",
+                            "throughput": "batch size divided by the interval between the two step completions",
                             "latency_breakdown": "Transformer layer service time per step"},
             "results": results,
         }

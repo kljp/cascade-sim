@@ -5,12 +5,12 @@ from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 
-from cascade_attention import (AttentionOptions, AttentionWave, Service, merge_work, normalization_work,
+from cascade_simulator.cascade_attention import (AttentionOptions, AttentionWave, Service, merge_work, normalization_work,
                                sum_services, vector_times)
-from cascade_backend import Operation, kernel
-from cascade_topology import DEFAULT_TOPOLOGY, Topology
-from model_profiles import BF16, INT32, Work
-from rubin_backend import UnsupportedPartitionError
+from cascade_simulator.backends.cascade_backend import Operation, kernel
+from cascade_simulator.backends.cascade_topology import DEFAULT_TOPOLOGY, Topology
+from cascade_simulator.model_profiles import BF16, INT32, Work
+from cascade_simulator.backends.rubin_backend import UnsupportedPartitionError
 
 ACCELERATOR = "amma+rubin"
 CHIPLETS = 16

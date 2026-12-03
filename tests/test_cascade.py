@@ -7,13 +7,13 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from cascade_attention import AttentionOptions, SRAM_PER_PE, Service, Timeline
-from cascade_backend import (MODES, BoundaryTransfer, Network, Shard, boundary_sends, boundary_transfer,
+from cascade_simulator.cascade_attention import AttentionOptions, SRAM_PER_PE, Service, Timeline
+from cascade_simulator.backends.cascade_backend import (MODES, BoundaryTransfer, Network, Shard, boundary_sends, boundary_transfer,
                              mode_layout, pipeline_paths, pipeline_schedule, placement, schedule_transfer)
 from cascade_dse import candidate_rows, sweep
-from cascade_gemm import GemmTile, routed_row_counts
-from cascade_sim import CASCADE_CHIPLET, UnsupportedPartitionError, Workload, resolve_model, simulate
-from cascade_topology import BRIDGES, CHIPLETS, EDGES, NEIGHBORS, PACKAGE_RING, package_topology, ring_round, route
+from cascade_simulator.cascade_gemm import GemmTile, routed_row_counts
+from cascade_simulator.simulator import CASCADE_CHIPLET, UnsupportedPartitionError, Workload, resolve_model, simulate
+from cascade_simulator.backends.cascade_topology import BRIDGES, CHIPLETS, EDGES, NEIGHBORS, PACKAGE_RING, package_topology, ring_round, route
 
 
 class CascadeTests(unittest.TestCase):

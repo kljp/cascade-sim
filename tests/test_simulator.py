@@ -10,8 +10,8 @@ from pathlib import Path
 
 import cascade_sim as sim
 import gpt_oss as model
-from model_profiles import GPT_OSS, Model
-from run_reporting import create_run_directory
+from cascade_simulator.model_profiles import GPT_OSS, Model
+from cascade_simulator.run_reporting import create_run_directory
 
 
 class ModelTests(unittest.TestCase):

@@ -9,7 +9,7 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from matplotlib.ticker import StrMethodFormatter
 
-from model_profiles import MODEL_PROFILES
+from cascade_simulator.model_profiles import MODEL_PROFILES
 
 LABELS = {"cascade": "CASCADE", "rubin": "Rubin", "amma+rubin": "AMMA+Rubin"}
 COLORS = {"cascade": "#196ca3", "rubin": "#ae5628", "amma+rubin": "#28796b"}

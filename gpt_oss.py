@@ -1,6 +1,6 @@
 """Compatibility helpers for the default GPT-OSS-120B workload."""
 
-from model_profiles import BF16, INT32, DEFAULT_MODEL, GPT_OSS, Work, causal_pairs
+from cascade_simulator.model_profiles import BF16, INT32, DEFAULT_MODEL, GPT_OSS, Work, causal_pairs
 
 LAYERS = GPT_OSS.layers
 MAX_CONTEXT = GPT_OSS.max_context

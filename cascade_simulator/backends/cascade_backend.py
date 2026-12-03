@@ -6,11 +6,11 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from functools import lru_cache
 
-from cascade_attention import (ATTENTION_SERVICE_FIELDS, Attention, AttentionOptions, Service,
+from cascade_simulator.cascade_attention import (ATTENTION_SERVICE_FIELDS, Attention, AttentionOptions, Service,
                                PES_PER_CHIPLET, merge_work, normalization_work, vector_times)
-from cascade_gemm import GemmTile, gemm_seconds, gemm_work, routed_row_counts
-from cascade_topology import DEFAULT_TOPOLOGY, Topology, ring_edges
-from model_profiles import BF16, INT32, Work
+from cascade_simulator.cascade_gemm import GemmTile, gemm_seconds, gemm_work, routed_row_counts
+from cascade_simulator.backends.cascade_topology import DEFAULT_TOPOLOGY, Topology, ring_edges
+from cascade_simulator.model_profiles import BF16, INT32, Work
 
 MODES = ("tp", "pp", "tp+cp", "tp+pp")
 GB = 10**9
@@ -21,6 +21,7 @@ ATTENTION_METRICS = {f"last_full_attention_{key}_us": None for key in ATTENTION_
 ATTENTION_METRICS.update(last_full_attention_latency_us=None, last_full_attention_bottleneck=None,
                          last_full_attention_kv_read_bytes=None, attention_peak_sram_bytes_per_pe=None)
 BOUNDARY_METRICS = dict(pp_boundary_service_ms=None, pp_boundary_exposed_ms=None, pp_feedback_service_ms=None,
+                        pp_boundary_exposed_last_step_ms=None,
                         decode_latency_without_pp_boundaries_ms=None)
 
 
@@ -640,8 +641,10 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False, attent
     boundary_wait = [0.0] * len(stages)
     end, first, last, busy = pipeline_schedule(*schedule, fixed_context=fixed_context,
                                                boundary_wait=boundary_wait if forward else None)
-    without_boundaries = (pipeline_schedule(*schedule, include_boundaries=False, fixed_context=fixed_context)[0]
-                          if steps and forward else end)
+    without_boundaries, last_without_boundaries = end, last
+    if steps and forward:
+        without_boundaries, _, last_without_boundaries, _ = pipeline_schedule(
+            *schedule, include_boundaries=False, fixed_context=fixed_context)
     bottleneck_chip = max(peak, key=peak.get)
     peak_gb = peak[bottleneck_chip]
     status = "not_run" if not steps else ("oom" if peak_gb > chip.hbm_gb else "ok")
@@ -699,6 +702,8 @@ def candidate(mode, model, workload, chip, net, *, include_handoff=False, attent
             "pp_boundary_service_ms": sum(stage["outgoing_pipeline_service_ms"] for stage in stage_metrics),
             "pp_feedback_service_ms": feedback_s * max(0, steps-1) * MS,
             "pp_boundary_exposed_ms": (end-without_boundaries)*MS,
+            "pp_boundary_exposed_last_step_ms": (
+                (last - last_without_boundaries) * MS if last is not None else None),
             "decode_latency_without_pp_boundaries_ms": without_boundaries*MS,
             **metrics, "stages": stage_metrics}
     if include_handoff and steps:

@@ -3,7 +3,7 @@
 import math
 from dataclasses import dataclass, replace
 
-from model_profiles import BF16, INT32
+from cascade_simulator.model_profiles import BF16, INT32
 
 DEFAULT_NVLINK_GBPS = 1800
 DEFAULT_NVLINK_HOP_NS = 900

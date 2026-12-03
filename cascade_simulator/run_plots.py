@@ -6,7 +6,7 @@ from matplotlib import rc_context
 from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 
-from run_reporting import COMPARISON_PHASES, comparison_phases
+from cascade_simulator.run_reporting import COMPARISON_PHASES, comparison_phases
 
 PHASE_COLORS = {"prefill": "#2563eb", "decode": "#c16612", "end_to_end": "#087e78"}
 LAYER_COLORS = {"full": "#2563eb", "full_dense": "#2563eb", "sliding": "#087e78",

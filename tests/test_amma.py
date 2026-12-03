@@ -4,10 +4,10 @@ import math
 import unittest
 from dataclasses import replace
 
-from amma_backend import MESH, device_counts
-from cascade_backend import Network
-from cascade_sim import Workload, simulate
-from rubin_backend import UnsupportedPartitionError
+from cascade_simulator.backends.amma_backend import MESH, device_counts
+from cascade_simulator.backends.cascade_backend import Network
+from cascade_simulator.simulator import Workload, simulate
+from cascade_simulator.backends.rubin_backend import UnsupportedPartitionError
 
 
 class AmmaRubinTests(unittest.TestCase):
