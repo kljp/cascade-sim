@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from cascade_simulator.cascade_attention import AttentionOptions, SRAM_PER_PE, Service, Timeline
 from cascade_simulator.backends.cascade_backend import (MODES, BoundaryTransfer, Network, Shard, boundary_sends, boundary_transfer,
@@ -120,7 +121,7 @@ class CascadeTests(unittest.TestCase):
         self.assertGreater(slower["decode"]["latency_ms"], summary["decode"]["latency_ms"])
 
     def test_multi_package_cascade_selects_one_common_mode(self):
-        workload = Workload(None, None, 2, 2_000)
+        workload = Workload(None, None, 2, 12_500)
         summary, rows = simulate(workload, devices=2, expert_routing="max-distinct")
         self.assertEqual(summary["parallelism"], "tp+cp")
         self.assertEqual(summary["system"]["package_modes"], ["tp+cp", "tp+cp"])
@@ -134,8 +135,8 @@ class CascadeTests(unittest.TestCase):
                      and row["layer_type"] == "full"}
         before = next(row for layer, row in attention.items() if layer <= 18)
         after = next(row for layer, row in attention.items() if layer > 18)
-        self.assertEqual(before["kv_read_bytes"], 2 * 256 * 1_001)
-        self.assertEqual(after["kv_read_bytes"], 2 * 256 * 1_001)
+        self.assertEqual(before["kv_read_bytes"], 2 * 256 * 6_251)
+        self.assertEqual(after["kv_read_bytes"], 2 * 256 * 6_251)
 
     def test_multi_package_dse_reports_unsupported_pp_and_oom(self):
         summary, _ = simulate(Workload(None, None, 8, 25_000), devices=3, gpu_overrides={"hbm_gb": 1})
@@ -253,8 +254,37 @@ class CascadeTests(unittest.TestCase):
                 self.assertEqual(sum(prompt.values()),
                                  model.cache_bytes(8, 131) * (factor if mode == "tp" else 1))
 
+    def test_microbatches_follow_total_pp_degree(self):
+        model = resolve_model("glm-4.5-air")
+        for mode, devices, batch, expected in (
+            ("tp+cp", 1, 8, (8,)),
+            ("tp+pp", 1, 1, (1,)),
+            ("tp+pp", 1, 2, (1, 1)),
+            ("tp+pp", 1, 3, (1, 1, 1)),
+            ("tp+pp", 1, 10, (3, 3, 2, 2)),
+            ("pp", 1, 3, (1, 1, 1)),
+            ("tp", 8, 8, (1,) * 8),
+            ("tp+cp", 8, 8, (1,) * 8),
+            ("tp+cp", 8, 32, (4,) * 8),
+            ("tp+pp", 8, 32, (1,) * 32),
+        ):
+            with self.subTest(mode=mode, devices=devices, batch=batch):
+                _, _, microbatches, _ = mode_layout(mode, model, batch, devices=devices)
+                self.assertEqual(microbatches, expected)
+
+    def test_dse_sweeps_context_by_default_and_accepts_final_lengths(self):
+        args = (("glm-4.5-air",), "bf16", "expected")
+        contexts = list(candidate_rows(sweep(*args, batch_sizes=(1,))))
+        self.assertEqual({row["context_length"] for row in contexts}, {12_500, 25_000, 50_000, 100_000})
+        self.assertTrue(all("final_seq_len" not in row for row in contexts))
+        with patch("cascade_dse.FINAL_SEQUENCE_LENGTHS", (1028, 1030)):
+            generation = list(candidate_rows(sweep(*args, batch_sizes=(1,), fixed_context=False)))
+        self.assertEqual({row["final_seq_len"] for row in generation}, {1028, 1030})
+        self.assertTrue(all(row["input_seq_len"] == 1024 and "context_length" not in row for row in generation))
+
     def test_dse_only_selects_fastest_feasible_candidate(self):
-        points = sweep(("glm-4.5-air",), "bf16", batch_sizes=(1, 32), context_length=100_000)
+        with patch("cascade_dse.FINAL_SEQUENCE_LENGTHS", (100_000,)):
+            points = sweep(("glm-4.5-air",), "bf16", batch_sizes=(1, 32))
         rows = list(candidate_rows(points))
         self.assertEqual(len(rows), 16)
         self.assertEqual({r["expert_routing"] for r in rows}, {"expected", "max-distinct"})

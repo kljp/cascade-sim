@@ -22,21 +22,21 @@ INPUT_SEQUENCE_LENGTH = 1024
 
 
 def sweep(models, precision, expert_routing="both", *, batch_sizes=BATCH_SIZES,
-          final_lengths=FINAL_SEQUENCE_LENGTHS, context_length=None, network=Network(),
+          fixed_context=True, network=Network(),
           attention_options=AttentionOptions(), gemm_tile=GemmTile()):
     results = []
     chiplet_count = len(network.topology.chiplets)
     policies = EXPERT_ROUTING_MODES if expert_routing == "both" else (expert_routing,)
-    lengths = (None,) if context_length is not None else final_lengths
     for key in models:
         model_by_policy = {policy: resolve_model(key, precision=precision, expert_routing=policy)
                            for policy in policies}
         spec = MODEL_PROFILES[key]
         chip = cascade_profile(model_by_policy[policies[0]].compute_precision, chiplet_count)
-        for final in lengths:
+        for length in FINAL_SEQUENCE_LENGTHS:
             for batch in batch_sizes:
-                workload = Workload(INPUT_SEQUENCE_LENGTH, final, batch, context_length)
-                if (final if context_length is None else workload.final_cache_context) > spec.max_context:
+                workload = (Workload(None, None, batch, context_length=length) if fixed_context else
+                            Workload(INPUT_SEQUENCE_LENGTH, length, batch))
+                if (workload.final_cache_context if fixed_context else length) > spec.max_context:
                     raise ValueError(f"{spec.name} supports up to {spec.max_context:,} context tokens")
                 for policy, model in model_by_policy.items():
                     candidates, best = evaluate(model, workload, chip, network, attention_options=attention_options,
@@ -101,7 +101,12 @@ def main():
     parser.add_argument("--precision", choices=PRECISION_PRESETS, default="bf16")
     parser.add_argument("--expert-routing", choices=("both", *EXPERT_ROUTING_MODES), default="both",
                         help="Expert routing policies to sweep (default: both)")
-    parser.add_argument("--context-length", type=int, help="Sweep a single decode step at this cached context")
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument("--context-length", dest="fixed_context", action="store_true",
+                        help="Measure one decode step per preset cached context (default)")
+    timing.add_argument("--final-seq-len", dest="fixed_context", action="store_false",
+                        help="Measure all decode steps up to each preset final sequence length")
+    parser.set_defaults(fixed_context=True)
     location = parser.add_mutually_exclusive_group()
     location.add_argument("--runs-dir", type=Path, default=Path("results"))
     location.add_argument("--out-dir", type=Path)
@@ -124,7 +129,7 @@ def main():
         attention_options = attention_from_arguments(args)
         gemm_tile = gemm_from_arguments(args)
         points = sweep(models, args.precision, args.expert_routing, network=network,
-                       attention_options=attention_options, gemm_tile=gemm_tile, context_length=args.context_length)
+                       attention_options=attention_options, gemm_tile=gemm_tile, fixed_context=args.fixed_context)
         directory = create_run_directory(started, "cascade-dse", args.runs_dir, args.out_dir)
         try:
             report = {
@@ -133,16 +138,16 @@ def main():
                 "precision_preset": args.precision,
                 "expert_routing": args.expert_routing,
                 "expert_routing_modes": tuple(dict.fromkeys(r["expert_routing"] for r in points)),
-                **({"context_length": args.context_length, "prefill": "off"}
-                   if args.context_length is not None else {"input_seq_len": INPUT_SEQUENCE_LENGTH,
-                                                             "final_sequence_lengths": FINAL_SEQUENCE_LENGTHS}),
+                **({"context_lengths": FINAL_SEQUENCE_LENGTHS, "prefill": "off"}
+                   if args.fixed_context else {"input_seq_len": INPUT_SEQUENCE_LENGTH,
+                                               "final_sequence_lengths": FINAL_SEQUENCE_LENGTHS}),
                 "batch_sizes": BATCH_SIZES, "modes": MODES,
                 "chiplets": chiplet_count, "network": network.report(),
                 "chiplet": asdict(cascade_profile("bf16", chiplet_count)),
                 "cascade_attention": attention_options.report(cascade_profile("bf16", chiplet_count)),
                 "cascade_gemm_tile": gemm_tile.report(),
                 "selection_metric": ("minimum isolated decode step latency among feasible candidates"
-                                     if args.context_length is not None else
+                                     if args.fixed_context else
                                      "minimum full decode latency among feasible candidates"),
                 "results": points,
             }
