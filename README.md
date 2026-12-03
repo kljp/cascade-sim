@@ -68,9 +68,9 @@ Single runs, comparisons without a routing override, and parallelism sweeps defa
 
 ## Accelerator specifications
 
-These are the simulator defaults. Throughput, HBM bandwidth and capacity, and decode power are per GPU or per package.
+These are the simulator defaults per GPU or per package. The energy model uses TDP as the default decode power.
 
-| `--accelerator` | Hardware unit | BF16 / FP8 / FP4 dense TFLOPS | FP32 SIMD TFLOPS | HBM bandwidth | HBM capacity | Decode power |
+| `--accelerator` | Hardware unit | BF16 / FP8 / FP4 dense TFLOPS | FP32 SIMD TFLOPS | HBM bandwidth | HBM capacity | TDP |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `cascade` (default) | CASCADE, 16 cHBM chiplets | 352 / 704 / 1,408 | 4.096 | 44 TB/s | 384 GB | 1,052 W |
 | `rubin` | Rubin GPU | 4,000 / 17,500 / 35,000 | 130 | 22 TB/s | 288 GB | 2,300 W |
@@ -109,7 +109,7 @@ Set the model and workload in `common`. Each named entry in `cases` selects one 
 
 Set `devices` per case when mixing accelerators. The comma-separated string is specific to AMMA+Rubin. Blackwell and H100 also default to one GPU when `devices` is omitted.
 
-Use CLI option names without the leading `--`. Use JSON arrays for multi-value flags such as `host-chiplets`, `"on"` or `"off"` for `prefill`, and `true` for switches such as `plots`. Set an inherited option to `null` to clear it. For example, clear a shared `precision` preset before adding independent weight or KV precision flags. Shared chiplet and D2D options apply to CASCADE cases. Each case writes to a subdirectory named after the case.
+Use CLI option names without the leading `--`. Use JSON arrays for multi-value flags such as `host-chiplets`, `"on"` or `"off"` for `prefill`, and `true` for switches such as `plots`. Set an inherited option to `null` to clear it. For example, clear a shared `precision` preset before adding independent weight or KV precision flags. Shared CASCADE chiplet and D2D options apply to CASCADE cases. Shared `amma-d2d-gbps` and `amma-d2d-hop-ns` apply to AMMA+Rubin cases. Each case writes to a subdirectory named after the case.
 
 The runner reads each case's `summary.json` and writes `comparison.csv`, `comparison.json`, and `comparison.svg` in the comparison directory. The SVG compares decode latency, throughput, and energy efficiency, plus prefill and end-to-end metrics for cases with prefill enabled. OOM and unsupported configurations appear as statuses. Failed configurations are reported individually, and remaining cases still run.
 
@@ -202,12 +202,12 @@ Activations cross PCIe when the next stage is on a different package. Token IDs 
 
 With `--prefill on`, the dedicated Rubin GPU is in addition to the `--devices` decoders. The prompt KV handoff assumes a shared 128 GB/s PCIe source link. For GPU decoders, it carries each rank's KV shard, including replicas. CASCADE distributes KV from its ingress chiplets over D2D. The handoff is reported separately from decode. Decode energy uses the sum of the participating decode device powers.
 
-| Link | Default fixed latency | Overrides |
-| --- | ---: | --- |
-| CASCADE D2D | 15 ns per hop | `--d2d-hop-ns`, `--d2d-gbps` |
-| AMMA D2D | 15 ns per hop | Fixed at 1,500 GB/s per direction |
-| NVLink | 900 ns per collective round | `--nvlink-hop-ns`, `--nvlink-gbps` |
-| PCIe | 1,500 ns per hop | `--pcie-hop-ns`, `--pcie-gbps` |
+| Link | Default bandwidth per direction | Default fixed latency | Overrides |
+| --- | ---: | ---: | --- |
+| CASCADE D2D | 128 GB/s | 15 ns per hop | `--d2d-hop-ns`, `--d2d-gbps` |
+| AMMA D2D | 1,500 GB/s | 15 ns per hop | `--amma-d2d-hop-ns`, `--amma-d2d-gbps` |
+| NVLink | 1,800 GB/s | 900 ns per collective round | `--nvlink-hop-ns`, `--nvlink-gbps` |
+| PCIe | 128 GB/s | 1,500 ns per hop | `--pcie-hop-ns`, `--pcie-gbps` |
 
 The simulator adds fixed latency to bandwidth time. For a D2D collective round, the fixed cost uses the longest routed path.
 
@@ -230,7 +230,9 @@ python3 cascade_sim.py --accelerator amma+rubin --devices 2,1 \
 
 AMMA runs attention normalization, QKV projection, RoPE, KV append, attention, and output projection. Rubin runs embedding, attention residual, FFN normalization, routing, dense or expert FFNs, and the LM head. AMMA packages divide the KV heads evenly by TP. Within each package, TP assigns one KV head per chiplet group and CP shards its sequence across the group's chiplets. With two AMMAs, GPT-OSS and GLM use TP4 × CP4 per package and Qwen3 uses TP2 × CP8. Rubin shards the FFN and vocabulary evenly across its GPUs. Incompatible partitions are reported as unsupported.
 
-Each AMMA package has 16 chiplets in a 4 × 4 nearest-neighbor mesh with 24 D2D links. AMMA uses fixed TP+CP and its own 12-core-per-chiplet attention model with 32 KiB per core. Default KV blocks contain 32 tokens for GPT-OSS, 16 for Qwen3, and 8 for GLM. The Tensor array prices score-wise softmax at 24 TOPS per chiplet. FP32 SIMD updates the running state once per subsequent block. The model overlaps eligible HBM, Tensor, and SIMD work inside attention. CASCADE's parallelism sweep, package-size overrides, and attention and GEMM tile flags apply only to CASCADE. [AMMA architecture](https://arxiv.org/abs/2604.26103) · [CASCADE evaluation, Sections 6.2 and 7.3](https://arxiv.org/html/2611.40808v1)
+Each AMMA package has 16 chiplets in a 4 × 4 nearest-neighbor mesh with 24 D2D links. The AMMA D2D overrides apply to this mesh during decode and prompt KV distribution. CASCADE's parallelism sweep, package-size overrides, and attention and GEMM tile flags apply only to CASCADE.
+
+The AMMA attention model uses 12 cores per chiplet. The 32 KiB SRAM assumption is represented by model-specific KV block presets of 32 tokens for GPT-OSS, 16 for Qwen3, and 8 for GLM. The Tensor array prices score-wise softmax at 24 TOPS per chiplet. FP32 SIMD updates the running state once per subsequent block. Smaller blocks increase the update count for the same KV read volume, so SIMD can limit attention throughput. The model overlaps eligible HBM, Tensor, and SIMD work and reports the dominant resource and each operation's service time. [AMMA architecture](https://arxiv.org/abs/2604.26103) · [CASCADE evaluation, Sections 6.2 and 7.3](https://arxiv.org/html/2611.40808v1)
 
 Every decode layer sends the hidden activation from the master Rubin through host memory to the master AMMA. The AMMA master broadcasts it over PCIe P2P. After attention, each AMMA sends its output projection partial sum back to the AMMA master, which reduces the results and returns the activation through host memory. The Rubin master broadcasts it over NVLink before FFN. The FFN All-Reduce makes the next activation available on the Rubin master.
 
