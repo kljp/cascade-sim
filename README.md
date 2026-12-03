@@ -35,13 +35,13 @@ python3 cascade_sim.py \
 
 `--prefill off` is the default. Decode starts with the prompt KV cache and the first generated token available. Add `--prefill on` to include prefill on a dedicated Rubin GPU, the PCIe KV handoff, and end-to-end metrics. The selected accelerator always performs decode.
 
-### Measure one decode step
+### Measure fixed-context decode throughput
 
 ```bash
 python3 cascade_sim.py --model gpt-oss-120b --batch-size 32 --context-length 25000 --output-format text
 ```
 
-`--context-length N` sets the number of cached tokens per request before the step. Full attention attends to up to `N + 1` tokens after KV append. This mode replaces the input and final lengths and sets prefill to off. It measures from a cold pipeline through the last microbatch and reports batch size divided by the step latency.
+`--context-length N` sets the number of cached tokens per request. Full attention attends to up to `N + 1` tokens after KV append. The simulator runs two consecutive steps at this same length with prefill off, regardless of input or final length flags. The primary decode latency, TPS, and energy metrics describe the interval between the first and second batch completions. Each batch completes when its last microbatch finishes. The CLI also shows first-batch latency, and `decode.replay` in `summary.json` contains the totals for both steps. The breakdown CSVs account for both steps.
 
 ## Model and precision options
 
@@ -97,7 +97,7 @@ See `python3 cascade_sim.py --help` for the remaining simulator options.
 python3 compare.py --config comparison.example.json --out-dir results/package-comparison
 ```
 
-Set the model and workload in `common`. Each named entry in `cases` selects one accelerator and can override shared settings such as precision and hardware rates. Put `context-length` in `common` to measure one decode step for every case.
+Set the model and workload in `common`. Each named entry in `cases` selects one accelerator and can override shared settings such as precision and hardware rates. Put `context-length` in `common` to compare the fixed-context completion interval, TPS, and energy efficiency for each case. The comparison table and CSV also include first-batch latency.
 
 | Case accelerator | JSON device setting |
 | --- | --- |

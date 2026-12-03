@@ -121,7 +121,7 @@ class CascadeTests(unittest.TestCase):
         self.assertGreater(slower["decode"]["latency_ms"], summary["decode"]["latency_ms"])
 
     def test_multi_package_cascade_selects_one_common_mode(self):
-        workload = Workload(None, None, 2, 12_500)
+        workload = Workload(None, None, 2, 12_500, context_repeats=1)
         summary, rows = simulate(workload, devices=2, expert_routing="max-distinct")
         self.assertEqual(summary["parallelism"], "tp+cp")
         self.assertEqual(summary["system"]["package_modes"], ["tp+cp", "tp+cp"])
@@ -310,6 +310,10 @@ class CascadeTests(unittest.TestCase):
         self.assertEqual(point["selected_parallelism"], "tp+pp")
         self.assertEqual(point["first_step_ms"], tp_pp["first_step_ms"])
         self.assertAlmostEqual(point["decode_tps"], 32_000 / tp_pp["last_step_ms"])
+        report, _ = simulate(Workload(None, None, 32, 25_000), expert_routing="max-distinct")
+        self.assertEqual(report["parallelism"], point["selected_parallelism"])
+        self.assertAlmostEqual(report["decode"]["latency_ms"], point["decode_latency_ms"])
+        self.assertAlmostEqual(report["decode"]["tokens_per_second"], point["decode_tps"])
 
     def test_gemm_tiles_charge_weight_and_activation_rereads(self):
         model = resolve_model("gpt-oss-120b")

@@ -10,12 +10,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from cascade_dse import BATCH_SIZES, FINAL_SEQUENCE_LENGTHS
-from cascade_simulator.simulator import (PRECISION_PRESETS, Workload, simulate, write_csv, write_reports)
+from cascade_simulator.simulator import (FIXED_CONTEXT_REPEATS, PRECISION_PRESETS, Workload, simulate, write_csv, write_reports)
 from cascade_simulator.model_profiles import EXPERT_ROUTING_MODES, MODEL_PROFILES
 from cascade_simulator.backends.rubin_backend import UnsupportedPartitionError
 from cascade_simulator.run_reporting import create_run_directory, display_number, run_name
 
-REPEATS = 2
+REPEATS = FIXED_CONTEXT_REPEATS
 DEVICES = (1, 2, 4, 8)
 REFERENCE_CONTEXT = 100_000
 REFERENCE_BATCH = {"gpt-oss-120b": 32, "qwen3-30b-a3b": 32, "glm-4.5-air": 8}
@@ -105,10 +105,8 @@ def result_row(model, batch, context, accelerator, devices, summary=None, reason
             mapping = f"TP{devices}"
         result.update(status=summary["status"], mapping=mapping, decode_power_w=decode["power_w"],
                       first_step_ms=decode["first_step_ms"], last_step_ms=decode["last_step_ms"])
-        step_ms = decode["last_step_ms"]
-        if step_ms is not None:
-            tps = batch * 1000 / step_ms
-            result.update(decode_step_ms=step_ms, decode_tps=tps, decode_tokens_per_joule=tps / decode["power_w"])
+        result.update(decode_step_ms=decode["latency_ms"], decode_tps=decode["tokens_per_second"],
+                      decode_tokens_per_joule=decode["tokens_per_joule"])
     return result
 
 

@@ -13,7 +13,7 @@ from decode_study import REPEATS, run_study, study_points
 
 class DecodeStudyTests(unittest.TestCase):
     def test_fixed_context_replay_preserves_kv_length(self):
-        isolated = Workload(None, None, 8, 4095)
+        isolated = Workload(None, None, 8, 4095, context_repeats=1)
         replay = Workload(None, None, 8, 4095, context_repeats=4)
         self.assertEqual(replay.final_cache_context, isolated.final_cache_context)
         for accelerator in ("cascade", "rubin", "amma+rubin"):
@@ -24,7 +24,8 @@ class DecodeStudyTests(unittest.TestCase):
                 self.assertEqual(many["timing_mode"], "fixed_context_replay")
                 self.assertEqual(many["decode"]["steps"], 4)
                 self.assertAlmostEqual(many["decode"]["first_step_ms"], many["decode"]["last_step_ms"])
-                self.assertAlmostEqual(many["decode"]["latency_ms"], once["decode"]["latency_ms"] * 4)
+                self.assertAlmostEqual(many["decode"]["replay"]["latency_ms"], once["decode"]["latency_ms"] * 4)
+                self.assertAlmostEqual(many["decode"]["latency_ms"], once["decode"]["latency_ms"])
                 self.assertEqual(sum(row["kv_read_bytes"] for row in many_rows),
                                  4 * sum(row["kv_read_bytes"] for row in once_rows))
 
@@ -59,7 +60,7 @@ class DecodeStudyTests(unittest.TestCase):
             decode = raw_summary["decode"]
             self.assertEqual(decode["steps"], 2)
             self.assertEqual(decode["steps"], REPEATS)
-            self.assertAlmostEqual(case["decode_step_ms"], decode["latency_ms"] - decode["first_step_ms"])
+            self.assertAlmostEqual(case["decode_step_ms"], decode["replay"]["latency_ms"] - decode["first_step_ms"])
             self.assertAlmostEqual(case["decode_tps"], 1000 * case["batch_size"] / case["decode_step_ms"])
             selected = next(item for item in raw_summary["parallelism_candidates"]
                             if item["parallelism"] == case["mapping"])

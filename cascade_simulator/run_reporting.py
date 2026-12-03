@@ -47,6 +47,7 @@ def comparison_rows(reports):
     rows = []
     phases = tuple(spec for spec in COMPARISON_PHASES if spec[0] == "decode"
                    or any(spec[0] in report for report in reports.values()))
+    fixed_context = any(report.get("timing_mode") == "fixed_context_replay" for report in reports.values())
     for configuration, report in reports.items():
         row = {"configuration": configuration, "accelerator": report["accelerator"], "status": report["status"],
                "parallelism": report.get("parallelism"), "chiplets": report.get("package_parameters", {}).get("chiplets"),
@@ -63,6 +64,8 @@ def comparison_rows(reports):
             for metric in COMPARISON_METRICS:
                 key = prefix + metric if metric.startswith("tokens_") else metric
                 row[f"{phase}_{metric}"] = values.get(key)
+        if fixed_context:
+            row["decode_first_step_ms"] = report.get("decode", {}).get("first_step_ms")
         rows.append(row)
     return rows
 
@@ -77,19 +80,25 @@ def format_comparison(report):
                  report["config"]["common"].get("model", "gpt-oss-120b"))
     workload = report["workload"]
     width = max(15, max(len(row["configuration"]) for row in rows) + 2)
-    lengths = (f"Cached context: {workload['context_length']:,} | One isolated decode step"
+    fixed_context = "decode_first_step_ms" in rows[0]
+    lengths = (f"Cached context: {workload['context_length']:,}"
                if "context_length" in workload else
                f"Prompt: {workload['input_seq_len']:,} | Final length: {workload['final_seq_len']:,}")
     lines = [f"{model} | Configuration comparison",
              f"Run: {report['run']['id']} | Results: {report['run']['output_directory']}",
              f"{lengths} | Batch: {workload['batch_size']:,}"]
     for phase, label, _ in comparison_phases(rows):
+        if fixed_context and phase == "decode":
+            label = "Decode completion interval"
+        first_step_header = f"{'First (ms)':>14}" if fixed_context and phase == "decode" else ""
         lines.extend(("", label,
-                      f"{'Configuration':<{width}}{'Status':<14}{'Latency (ms)':>16}{'Tokens/s':>16}{'Tokens/J':>14}"))
+                      f"{'Configuration':<{width}}{'Status':<14}{'Latency (ms)':>16}{'Tokens/s':>16}"
+                      f"{'Tokens/J':>14}{first_step_header}"))
         for row in rows:
             values = [display_number(row[f"{phase}_{metric}"]) for metric in COMPARISON_METRICS[:3]]
+            first_step = f"{display_number(row['decode_first_step_ms']):>14}" if first_step_header else ""
             lines.append(f"{row['configuration']:<{width}}{row['status'].upper():<14}"
-                         f"{values[0]:>16}{values[1]:>16}{values[2]:>14}")
+                         f"{values[0]:>16}{values[1]:>16}{values[2]:>14}{first_step}")
     lines.append("")
     for row in rows:
         name = row["configuration"]
@@ -127,7 +136,10 @@ def format_report(summary):
     ]
     if run["name"]:
         lines.insert(2, f"Name: {run['name']}")
-    if summary.get("timing_mode") == "isolated_decode_step":
+    replay = summary.get("timing_mode") == "fixed_context_replay"
+    if replay:
+        lines.append("Timing: fixed-context decode completion interval with prefill off")
+    elif summary.get("timing_mode") == "isolated_decode_step":
         lines.append("Timing: one isolated decode step with prefill off")
 
     precision = summary["precision"]
@@ -181,15 +193,20 @@ def format_report(summary):
         label = ("Common CASCADE intra-package parallelism" if summary["system"]["decode_devices"] > 1
                  else "Selected CASCADE parallelism")
         lines.extend(("", f"{label}: {selected.upper()}"))
+        latency_key = "last_step_ms" if replay else "decode_latency_ms"
+        throughput_key = "last_step_tps" if replay else "decode_tps"
+        interval_label = "interval" if replay else "decode"
         for candidate in summary["parallelism_candidates"]:
             mode = candidate["parallelism"].upper()
             if candidate.get("reason"):
                 lines.append(f"  {mode:<6} UNSUPPORTED: {candidate['reason']}")
             else:
                 lines.append(f"  {mode:<6} {candidate['status'].upper():<8} "
-                             f"{display_number(candidate['decode_latency_ms'])} ms decode, "
-                             f"{display_number(candidate['decode_tps'])} tokens/s, "
+                             f"{display_number(candidate[latency_key])} ms {interval_label}, "
+                             f"{display_number(candidate[throughput_key])} tokens/s, "
                              f"peak {display_number(candidate['peak_chiplet_gb'])} GB/chiplet")
+                if replay:
+                    lines.append(f"    First batch: {display_number(candidate['first_step_ms'])} ms")
                 if candidate.get("last_full_attention_latency_us") is not None:
                     lines.append(f"    Last full attention: {display_number(candidate['last_full_attention_latency_us'])}"
                                  f" us, leading resource: {candidate['last_full_attention_bottleneck']}")
@@ -217,6 +234,8 @@ def format_report(summary):
     lines.append("")
     if "prefill" in summary:
         lines.append(f"TTFT (ms): {display_number(summary['prefill']['ttft_ms'])}")
+    if replay:
+        lines.append(f"First batch latency (ms): {display_number(summary['decode']['first_step_ms'])}")
     lines.append(f"Mean TPOT (ms): {display_number(summary['decode']['mean_tpot_ms'])}")
     memory = summary["memory"]
     if "amma_parameters" in summary:

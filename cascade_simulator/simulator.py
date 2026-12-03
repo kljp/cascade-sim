@@ -25,6 +25,7 @@ GB = 10**9
 TERA = 10**12
 MS = 1000
 MAX_CONTEXT = max(profile.max_context for profile in MODEL_PROFILES.values())
+FIXED_CONTEXT_REPEATS = 2
 UNSUPPORTED_CONFIGURATION_EXIT = 3
 CASCADE_NETWORK_OPTIONS = ("chiplets", "host-chiplets", "d2d-gbps", "d2d-hop-ns")
 RUBIN_NETWORK_OPTIONS = ("nvlink-gbps", "nvlink-hop-ns")
@@ -40,12 +41,15 @@ class Workload:
     final_seq_len: int | None
     batch_size: int
     context_length: int | None = None
-    context_repeats: int = 1
+    context_repeats: int | None = None
     allow_context_extrapolation: bool = False
 
     def __post_init__(self):
         if self.batch_size < 1:
             raise ValueError("Batch size must be positive")
+        if self.context_repeats is None:
+            repeats = FIXED_CONTEXT_REPEATS if self.context_length is not None else 1
+            object.__setattr__(self, "context_repeats", repeats)
         if type(self.context_repeats) is not int or self.context_repeats < 1:
             raise ValueError("Context repeats must be a positive integer")
         if self.context_length is None and (self.context_repeats != 1 or self.allow_context_extrapolation):
@@ -54,7 +58,7 @@ class Workload:
             if type(self.context_length) is not int or self.context_length < 0:
                 raise ValueError("Context length must be a nonnegative integer")
             if self.context_length >= MAX_CONTEXT and not self.allow_context_extrapolation:
-                raise ValueError(f"Require context length < {MAX_CONTEXT} for isolated decode")
+                raise ValueError(f"Require context length < {MAX_CONTEXT} for fixed-context decode")
             object.__setattr__(self, "input_seq_len", None)
             object.__setattr__(self, "final_seq_len", None)
         elif (self.input_seq_len is None or self.final_seq_len is None
@@ -636,7 +640,13 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
                       communication={link: {"ms": math.fsum(row[f"{link}_ms"] for row in decode),
                                             "bytes": sum(row[f"{link}_bytes"] for row in decode)}
                                      for link in amma.LINKS})
+    replay = workload.context_repeats > 1
     decode_metrics = phase_metrics(batch * steps, decode_ms, decode_power)
+    replay_metrics = {}
+    if replay and not unsupported:
+        replay_metrics = {"replay": decode_metrics}
+        interval_ms = (decode_ms - first_ms) / (steps - 1)
+        decode_metrics = phase_metrics(batch, interval_ms, decode_power)
     phase_report = {}
     prefill_rows = []
     if prefill:
@@ -717,9 +727,11 @@ def simulate(workload, gpu=None, options=Options(), *, model_name="gpt-oss-120b"
         **phase_report,
         "decode": {
             **decode_metrics,
+            **replay_metrics,
             **({"latency_ms": None, "energy_j": None, "tokens": 0} if unsupported else {}),
             "steps": steps,
-            "mean_tpot_ms": decode_ms / steps if steps and not unsupported else None,
+            "mean_tpot_ms": (decode_metrics["latency_ms"] if replay else decode_ms / steps)
+                            if steps and not unsupported else None,
             "first_step_ms": first_ms,
             "last_step_ms": last_ms,
         },
@@ -835,7 +847,7 @@ def main():
     parser.add_argument("--input-seq-len", type=int, help="Prompt tokens per request for a generation run")
     parser.add_argument("--final-seq-len", type=int, help="Prompt plus generated tokens for a generation run")
     parser.add_argument("--context-length", type=int,
-                        help="Cached tokens before one isolated decode step; disables prefill")
+                        help="Cached tokens per request for consecutive decode steps; disables prefill")
     parser.add_argument("--batch-size", required=True, type=int, help="Same-length requests in one batch")
     output = parser.add_argument_group("run reports")
     location = output.add_mutually_exclusive_group()

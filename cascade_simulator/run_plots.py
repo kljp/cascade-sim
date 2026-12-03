@@ -24,7 +24,8 @@ def bar_label(value):
 def phase_metrics_figure(summary):
     phases = [(key, label, prefix) for key, label, prefix in COMPARISON_PHASES if key in summary]
     figure = Figure(figsize=(11, 3.8), layout="constrained")
-    figure.suptitle("Phase metrics")
+    replay = summary.get("timing_mode") == "fixed_context_replay"
+    figure.suptitle("Decode completion interval" if replay else "Phase metrics")
     for axis, metric, title in zip(
         figure.subplots(1, 3),
         ("latency_ms", "tokens_per_second", "tokens_per_joule"),
@@ -115,7 +116,8 @@ def write_plots(directory, summary, rows, layers):
         charts["layer_breakdown.svg"] = layer_figure(layers, phases)
     if "parallelism_candidates" in summary:
         charts["parallelism_dse.svg"] = parallelism_figure(
-            summary["parallelism_candidates"], summary["parallelism"])
+            summary["parallelism_candidates"], summary["parallelism"],
+            fixed_context=summary.get("timing_mode") == "fixed_context_replay")
     if "amma_parameters" in summary and "decode" in phases:
         charts["amma_rubin_breakdown.svg"] = amma_rubin_figure(rows)
     with rc_context({"svg.fonttype": "none"}):
@@ -160,6 +162,8 @@ def write_comparison_plot(directory, rows):
                ("tokens_per_joule", "Tokens/J"))
     labels = [row.get("configuration") or row["accelerator"] for row in rows]
     for (phase, name, _), axes in zip(phases, figure.subplots(len(phases), 3, squeeze=False)):
+        if phase == "decode" and "decode_first_step_ms" in rows[0]:
+            name = "Decode completion interval"
         for (metric, title), axis in zip(metrics, axes):
             values = [row[f"{phase}_{metric}"] if row["status"] == "ok" else None for row in rows]
             bars = axis.bar(labels, [value or 0 for value in values], color=PHASE_COLORS[phase])
@@ -222,15 +226,16 @@ def write_dse_plot(directory, results, modes):
         figure.savefig(directory / "parallelism_dse.svg")
 
 
-def parallelism_figure(candidates, selected):
+def parallelism_figure(candidates, selected, *, fixed_context=False):
     figure = Figure(figsize=(7.8, 3.8), layout="constrained")
     axis = figure.subplots()
     figure.suptitle("CASCADE parallelism candidates")
+    throughput_key = "last_step_tps" if fixed_context else "decode_tps"
     colors = [DSE_COLORS.get(c["parallelism"], "#256c4c") if c["status"] == "ok" else "#d4d4d4"
               for c in candidates]
     bars = axis.bar([c["parallelism"].upper() for c in candidates],
-                    [c["decode_tps"] if c["status"] == "ok" else 0 for c in candidates], color=colors)
-    labels = [f"{c['decode_tps']:,.1f}" + (" selected" if c["parallelism"] == selected else "")
+                    [c[throughput_key] if c["status"] == "ok" else 0 for c in candidates], color=colors)
+    labels = [f"{c[throughput_key]:,.1f}" + (" selected" if c["parallelism"] == selected else "")
               if c["status"] == "ok" else c["status"].upper() for c in candidates]
     axis.bar_label(bars, labels=labels, padding=4)
     axis.set_ylabel("Decode tokens/s")

@@ -11,7 +11,7 @@ from pathlib import Path
 from cascade_simulator.cascade_attention import AttentionOptions, add_attention_arguments, attention_from_arguments
 from cascade_simulator.backends.cascade_backend import MODES, Network, evaluate
 from cascade_simulator.cascade_gemm import GemmTile, add_gemm_arguments, gemm_from_arguments
-from cascade_simulator.simulator import (PRECISION_PRESETS, Workload, add_network_arguments, cascade_profile,
+from cascade_simulator.simulator import (FIXED_CONTEXT_REPEATS, PRECISION_PRESETS, Workload, add_network_arguments, cascade_profile,
                          network_from_arguments, resolve_model, write_csv)
 from cascade_simulator.model_profiles import EXPERT_ROUTING_MODES, MODEL_PROFILES
 from cascade_simulator.run_reporting import create_run_directory, display_number
@@ -19,7 +19,6 @@ from cascade_simulator.run_reporting import create_run_directory, display_number
 BATCH_SIZES = (1, 2, 4, 8, 16, 32)
 FINAL_SEQUENCE_LENGTHS = (12_500, 25_000, 50_000, 100_000)
 INPUT_SEQUENCE_LENGTH = 1024
-CONTEXT_REPEATS = 2
 
 
 def sweep(models, precision, expert_routing="both", *, batch_sizes=BATCH_SIZES,
@@ -37,7 +36,7 @@ def sweep(models, precision, expert_routing="both", *, batch_sizes=BATCH_SIZES,
         chip = cascade_profile(model_by_policy[policies[0]].compute_precision, chiplet_count)
         for length in FINAL_SEQUENCE_LENGTHS:
             for batch in batch_sizes:
-                workload = (Workload(None, None, batch, context_length=length, context_repeats=CONTEXT_REPEATS)
+                workload = (Workload(None, None, batch, context_length=length)
                             if fixed_context else
                             Workload(INPUT_SEQUENCE_LENGTH, length, batch))
                 if (workload.final_cache_context if fixed_context else length) > spec.max_context:
@@ -146,7 +145,7 @@ def main():
                 "precision_preset": args.precision,
                 "expert_routing": args.expert_routing,
                 "expert_routing_modes": tuple(dict.fromkeys(r["expert_routing"] for r in points)),
-                **({"context_lengths": FINAL_SEQUENCE_LENGTHS, "context_repeats": CONTEXT_REPEATS, "prefill": "off"}
+                **({"context_lengths": FINAL_SEQUENCE_LENGTHS, "context_repeats": FIXED_CONTEXT_REPEATS, "prefill": "off"}
                    if args.fixed_context else {"input_seq_len": INPUT_SEQUENCE_LENGTH,
                                                "final_sequence_lengths": FINAL_SEQUENCE_LENGTHS}),
                 "batch_sizes": BATCH_SIZES, "modes": MODES,
